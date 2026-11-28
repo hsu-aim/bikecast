@@ -1,0 +1,6 @@
+data/
+model_tmp/
+*.tar.gz
+.env
+infra/
+.venv
