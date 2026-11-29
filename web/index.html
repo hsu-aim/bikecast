@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BikeCast - 성북구 따릉이 잔여 대수 예측 대시보드</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-badge">BikeCast</span>
+        <div>
+          <h1>성북구 공공자전거 잔여 대수 예측 서비스</h1>
+          <p class="subtitle">팀 따르릉 | 실시간 1~3시간 예측(POST /predict) 및 24시간 배치 조회(GET /forecasts)</p>
+        </div>
+      </div>
+
+      <div class="api-config">
+        <div class="mode-group">
+          <label for="apiMode">실행 모드</label>
+          <select id="apiMode">
+            <option value="live">AWS API Gateway 연동</option>
+            <option value="mock">로컬 데모 시뮬레이션 (과금 없음)</option>
+          </select>
+        </div>
+        <div class="url-group" id="apiUrlGroup">
+          <label for="apiBaseUrl">API Gateway 기본 URL</label>
+          <div class="url-input-row">
+            <input
+              type="url"
+              id="apiBaseUrl"
+              placeholder="https://<api-id>.execute-api.ap-northeast-2.amazonaws.com"
+              autocomplete="off"
+            />
+            <button type="button" id="saveUrlBtn" class="btn btn-secondary">저장</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- 좌측 입력 패널 -->
+    <aside class="panel control-panel">
+      <section class="control-section">
+        <div class="section-head">
+          <h2>1. 대여소 선택</h2>
+          <span class="count-pill">성북구 81개소</span>
+        </div>
+
+        <label for="stationSearch">번호 검색 또는 목록 선택</label>
+        <input
+          type="text"
+          id="stationSearch"
+          placeholder="대여소 번호 필터 (예: 1302)"
+          autocomplete="off"
+        />
+        <select id="stationSelect" size="6" aria-label="성북구 대여소 목록"></select>
+
+        <div class="manual-id-box">
+          <label for="stationIdInput">요청 station_id (직접 수정 가능)</label>
+          <div class="inline-row">
+            <input type="text" id="stationIdInput" value="01302" />
+            <button type="button" id="demo404Btn" class="btn btn-danger-outline" title="수행계획서 필수 오류 시연">
+              404 오류 시연 (99999)
+            </button>
+          </div>
+          <p class="help-text">미등록 대여소 번호(예: 99999)를 조회하면 404 STATION_NOT_FOUND 응답과 로그 기록을 시연할 수 있습니다.</p>
+        </div>
+      </section>
+
+      <hr class="divider" />
+
+      <section class="control-section">
+        <div class="section-head">
+          <h2>2. 실시간 예측 조건</h2>
+          <span class="route-pill">POST /predict</span>
+        </div>
+
+        <label for="predictDatetime">기준 일시 (KST)</label>
+        <input type="datetime-local" id="predictDatetime" />
+
+        <div class="preset-row">
+          <span class="preset-label">날씨 프리셋:</span>
+          <button type="button" class="chip-btn" data-preset="mild">평시 맑음</button>
+          <button type="button" class="chip-btn" data-preset="cold">출근 한파</button>
+          <button type="button" class="chip-btn" data-preset="rain">우천 시나리오</button>
+        </div>
+
+        <div class="grid-2">
+          <div>
+            <label for="optTemp">기온 (°C)</label>
+            <input type="number" id="optTemp" step="0.1" value="8.5" />
+          </div>
+          <div>
+            <label for="optRain">강수량 (mm)</label>
+            <input type="number" id="optRain" step="0.1" min="0" value="0.0" />
+          </div>
+          <div>
+            <label for="optWind">풍속 (m/s)</label>
+            <input type="number" id="optWind" step="0.1" min="0" value="2.1" />
+          </div>
+          <div>
+            <label for="optHumidity">습도 (%)</label>
+            <input type="number" id="optHumidity" step="1" min="0" max="100" value="55" />
+          </div>
+        </div>
+
+        <label for="optParkedNow">현재 주차 대수 직접 지정 (선택)</label>
+        <input
+          type="number"
+          id="optParkedNow"
+          step="1"
+          min="0"
+          placeholder="비워두면 서울시 실시간 API / 기준값 자동 조회"
+        />
+
+        <button type="button" id="runPredictBtn" class="btn btn-primary btn-block">
+          실시간 1~3시간 잔여 대수 예측 실행
+        </button>
+      </section>
+
+      <hr class="divider" />
+
+      <section class="control-section">
+        <div class="section-head">
+          <h2>3. 시간대별 배치 조회</h2>
+          <span class="route-pill">GET /forecasts</span>
+        </div>
+
+        <label for="forecastDate">조회 날짜 (YYYY-MM-DD)</label>
+        <input type="date" id="forecastDate" />
+
+        <button type="button" id="runForecastBtn" class="btn btn-accent btn-block">
+          24시간 배치 예측 결과 조회
+        </button>
+      </section>
+    </aside>
+
+    <!-- 우측 결과 영역 -->
+    <section class="results-area">
+      <!-- 운영 추적 메타데이터 바 (수행계획서 DynamoDB / CloudWatch 대조용) -->
+      <div class="panel trace-bar" id="traceBar">
+        <div class="trace-item">
+          <span class="trace-label">HTTP 상태</span>
+          <span class="trace-val status-badge status-idle" id="metaStatus">대기 중</span>
+        </div>
+        <div class="trace-item trace-wide">
+          <span class="trace-label">request_id (DynamoDB / CloudWatch 추적키)</span>
+          <div class="copy-row">
+            <code id="metaRequestId">-</code>
+            <button type="button" id="copyReqIdBtn" class="btn-mini" disabled>복사</button>
+          </div>
+        </div>
+        <div class="trace-item">
+          <span class="trace-label">model_version</span>
+          <code id="metaModelVersion">-</code>
+        </div>
+        <div class="trace-item">
+          <span class="trace-label">dataset</span>
+          <code id="metaDatasetVersion">-</code>
+        </div>
+        <div class="trace-item">
+          <span class="trace-label">응답 지연</span>
+          <strong id="metaLatency">-</strong>
+        </div>
+      </div>
+
+      <!-- 오류 알림 배너 -->
+      <div class="alert-error hidden" id="errorBanner" role="alert">
+        <div class="alert-title" id="errorTitle">오류 응답 수신</div>
+        <p class="alert-msg" id="errorMessage"></p>
+      </div>
+
+      <!-- 실시간 예측 카드 영역 -->
+      <section class="panel result-card">
+        <div class="card-header">
+          <div>
+            <h2>실시간 잔여 주차 대수 예측 (1~3시간 뒤)</h2>
+            <p class="card-desc" id="predictSummaryText">
+              좌측에서 대여소와 기상 조건을 선택한 뒤 예측 실행 버튼을 눌러 주세요.
+            </p>
+          </div>
+          <div class="legend-group">
+            <span class="level-tag level-low">부족 (&lt; 4대)</span>
+            <span class="level-tag level-normal">보통 (4~15대)</span>
+            <span class="level-tag level-high">여유 (&ge; 15대)</span>
+          </div>
+        </div>
+
+        <div class="current-strip hidden" id="currentBikeStrip">
+          <div>
+            <span class="strip-label">대상 대여소</span>
+            <strong id="curStationLabel">-</strong>
+          </div>
+          <div>
+            <span class="strip-label">기준 시각</span>
+            <strong id="curRequestTime">-</strong>
+          </div>
+          <div>
+            <span class="strip-label">현재 주차 대수 (parked_now)</span>
+            <strong class="highlight-num" id="curParkedNow">-</strong>
+          </div>
+          <div>
+            <span class="strip-label">현재 대수 출처</span>
+            <span class="source-pill" id="curParkedSource">-</span>
+          </div>
+        </div>
+
+        <div class="horizon-grid" id="horizonGrid">
+          <div class="horizon-box placeholder-box">
+            <span class="h-badge">+1시간 (h1)</span>
+            <div class="h-value">-</div>
+            <div class="h-sub">예측 대기 중</div>
+          </div>
+          <div class="horizon-box placeholder-box">
+            <span class="h-badge">+2시간 (h2)</span>
+            <div class="h-value">-</div>
+            <div class="h-sub">예측 대기 중</div>
+          </div>
+          <div class="horizon-box placeholder-box">
+            <span class="h-badge">+3시간 (h3)</span>
+            <div class="h-value">-</div>
+            <div class="h-sub">예측 대기 중</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 24시간 배치 예측 차트 및 테이블 영역 -->
+      <section class="panel result-card">
+        <div class="card-header">
+          <div>
+            <h2>시간대별 배치 예측 조회 (00시~23시)</h2>
+            <p class="card-desc" id="forecastSummaryText">
+              EventBridge 배치로 DynamoDB(bikecast-forecasts)에 사전 저장된 24시간 예측 결과를 조회합니다.
+            </p>
+          </div>
+          <div class="batch-meta">
+            <span class="strip-label">batch_run_id:</span>
+            <code id="metaBatchRunId">-</code>
+          </div>
+        </div>
+
+        <div class="chart-wrap" id="forecastChartWrap">
+          <div class="empty-state" id="forecastEmpty">조회 버튼을 누르면 24시간 예측 막대 그래프와 상세 표가 표시됩니다.</div>
+          <div class="bar-chart hidden" id="forecastBarChart" aria-label="24시간 잔여 대수 예측 그래프"></div>
+        </div>
+
+        <details class="table-details hidden" id="forecastTableDetails">
+          <summary>시간대별 수치 표 펼쳐보기 (24개 행)</summary>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>목표 시각 (KST)</th>
+                  <th>예상 잔여 대수</th>
+                  <th>수준 (level)</th>
+                  <th>운영 판단 가이드</th>
+                </tr>
+              </thead>
+              <tbody id="forecastTableBody"></tbody>
+            </table>
+          </div>
+        </details>
+      </section>
+
+      <!-- 요청 / 응답 원본 JSON 증빙 뷰어 -->
+      <section class="panel raw-panel">
+        <details id="rawJsonDetails">
+          <summary>최근 API 요청 / 응답 원본 JSON 확인 (시연 및 보고서 캡처용)</summary>
+          <div class="raw-grid">
+            <div>
+              <h3>요청 정보 (Request)</h3>
+              <pre id="rawRequestPre">아직 호출 기록이 없습니다.</pre>
+            </div>
+            <div>
+              <h3>응답 본문 (Response)</h3>
+              <pre id="rawResponsePre">아직 호출 기록이 없습니다.</pre>
+            </div>
+          </div>
+        </details>
+      </section>
+    </section>
+  </main>
+
+  <script src="stations.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
