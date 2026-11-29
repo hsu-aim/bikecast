@@ -1,0 +1,305 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  BikeCast(팀 따르릉) 공용 환경 - S3 버킷, SageMaker 실행 역할, Lambda 실행 역할,
+  팀원 IAM 그룹, DynamoDB 테이블, 월 예산 알림. 리전: ap-northeast-2(서울)에서 배포.
+
+Parameters:
+  BucketName:
+    Type: String
+    Description: 전 세계에서 유일한 버킷 이름 (예 bikecast-example-bucket)
+    AllowedPattern: "^[a-z0-9][a-z0-9.-]{2,62}$"
+  BudgetEmail:
+    Type: String
+    Description: 예산 알림을 받을 이메일
+  MonthlyBudgetUsd:
+    Type: Number
+    Default: 5
+
+Resources:
+  # ---------- 데이터·모델 저장소 ----------
+  DataBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Ref BucketName
+      VersioningConfiguration: { Status: Enabled }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-versions
+            Status: Enabled
+            NoncurrentVersionExpiration: { NoncurrentDays: 30 }
+      Tags: [{ Key: project, Value: bikecast }]
+
+  RequestsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: bikecast-requests
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: request_id, AttributeType: S }]
+      KeySchema: [{ AttributeName: request_id, KeyType: HASH }]
+      Tags: [{ Key: project, Value: bikecast }]
+
+  ForecastsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: bikecast-forecasts
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: station_id, AttributeType: S }
+        - { AttributeName: forecast_datetime, AttributeType: S }
+      KeySchema:
+        - { AttributeName: station_id, KeyType: HASH }
+        - { AttributeName: forecast_datetime, KeyType: RANGE }
+      Tags: [{ Key: project, Value: bikecast }]
+
+  # ---------- SageMaker 실행 역할 (학습·추론 작업이 사용) ----------
+  SageMakerExecRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: bikecast-sagemaker-exec-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: sagemaker.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: bikecast-sagemaker-exec
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: BucketList
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt DataBucket.Arn
+              - Sid: BucketObjects
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub "${DataBucket.Arn}/*"
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/sagemaker/*"
+              - Sid: Metrics
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition: { StringLike: { "cloudwatch:namespace": "/aws/sagemaker/*" } }
+              - Sid: PullBuiltInImages
+                Effect: Allow
+                Action: [ecr:GetAuthorizationToken, ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:BatchCheckLayerAvailability]
+                Resource: "*"
+      Tags: [{ Key: project, Value: bikecast }]
+
+  # ---------- Lambda 실행 역할 (API·배치 Lambda가 실행 중에 사용, 최소 권한) ----------
+  # 이름 규칙(코드와 맞춰야 함): 엔드포인트 bikecast-endpoint, 함수 bikecast-*,
+  # 서울시 API 키 비밀값 bikecast/seoul-api-key
+  LambdaExecRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: bikecast-lambda-exec-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: bikecast-lambda-exec-policy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/bikecast-*"
+              - Sid: InvokeModel
+                Effect: Allow
+                Action: sagemaker:InvokeEndpoint
+                Resource: !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint/bikecast-endpoint"
+              - Sid: Tables
+                Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:Query, dynamodb:BatchWriteItem]
+                Resource: [!GetAtt RequestsTable.Arn, !GetAtt ForecastsTable.Arn]
+              - Sid: SeoulApiKey
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bikecast/seoul-api-key-*"
+              - Sid: StationList
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "${DataBucket.Arn}/processed/*"
+      Tags: [{ Key: project, Value: bikecast }]
+
+  # ---------- 팀원 그룹 (두 사람 모두 이 그룹에 가입) ----------
+  TeamGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: bikecast-team
+
+  TeamPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: bikecast-team-policy
+      Groups: [!Ref TeamGroup]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: SeeBuckets
+            Effect: Allow
+            Action: [s3:ListAllMyBuckets, s3:GetBucketLocation]
+            Resource: "*"
+          - Sid: ProjectBucket
+            Effect: Allow
+            Action: [s3:ListBucket, s3:ListBucketVersions]
+            Resource: !GetAtt DataBucket.Arn
+          - Sid: ProjectObjects
+            Effect: Allow
+            Action: [s3:GetObject, s3:GetObjectVersion, s3:PutObject, s3:DeleteObject]
+            Resource: !Sub "${DataBucket.Arn}/*"
+          - Sid: SageMakerReadOnly
+            Effect: Allow
+            Action: [sagemaker:List*, sagemaker:Describe*, sagemaker:Search, sagemaker:GetSearchSuggestions]
+            Resource: "*"
+          - Sid: SageMakerProjectResources
+            Effect: Allow
+            Action:
+              - sagemaker:CreateTrainingJob
+              - sagemaker:StopTrainingJob
+              - sagemaker:CreateTransformJob
+              - sagemaker:StopTransformJob
+              - sagemaker:CreateModel
+              - sagemaker:DeleteModel
+              - sagemaker:CreateEndpointConfig
+              - sagemaker:DeleteEndpointConfig
+              - sagemaker:CreateEndpoint
+              - sagemaker:UpdateEndpoint
+              - sagemaker:DeleteEndpoint
+              - sagemaker:InvokeEndpoint
+              - sagemaker:AddTags
+            Resource:
+              - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:training-job/bikecast-*"
+              - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:transform-job/bikecast-*"
+              - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:model/bikecast-*"
+              - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint-config/bikecast-*"
+              - !Sub "arn:aws:sagemaker:${AWS::Region}:${AWS::AccountId}:endpoint/bikecast-*"
+          - Sid: PassOnlyExecRoleToSageMaker
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !GetAtt SageMakerExecRole.Arn
+            Condition: { StringEquals: { "iam:PassedToService": sagemaker.amazonaws.com } }
+          - Sid: ProjectTables
+            Effect: Allow
+            Action: [dynamodb:DescribeTable, dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem,
+                     dynamodb:DeleteItem, dynamodb:Query, dynamodb:Scan, dynamodb:BatchWriteItem]
+            Resource: [!GetAtt RequestsTable.Arn, !GetAtt ForecastsTable.Arn]
+          - Sid: ListTables
+            Effect: Allow
+            Action: dynamodb:ListTables
+            Resource: "*"
+          - Sid: ReadLogsAndMetrics
+            Effect: Allow
+            Action: [logs:DescribeLogGroups, logs:DescribeLogStreams, logs:GetLogEvents, logs:FilterLogEvents,
+                     logs:StartQuery, logs:GetQueryResults, cloudwatch:GetMetricData, cloudwatch:ListMetrics,
+                     cloudwatch:GetMetricStatistics]
+            Resource: "*"
+          - Sid: ViewCostAndBudget
+            Effect: Allow
+            Action: [budgets:ViewBudget, ce:GetCostAndUsage]
+            Resource: "*"
+          - Sid: SelfManageCredentials
+            Effect: Allow
+            Action: [iam:GetUser, iam:ChangePassword, iam:GetLoginProfile, iam:ListAccessKeys,
+                     iam:CreateAccessKey, iam:DeleteAccessKey, iam:UpdateAccessKey,
+                     iam:ListMFADevices, iam:EnableMFADevice, iam:ResyncMFADevice]
+            Resource: !Sub "arn:aws:iam::${AWS::AccountId}:user/${!aws:username}"
+          - Sid: SelfManageMfa
+            Effect: Allow
+            Action: [iam:CreateVirtualMFADevice, iam:DeleteVirtualMFADevice]
+            Resource: !Sub "arn:aws:iam::${AWS::AccountId}:mfa/${!aws:username}*"
+          - Sid: SeeAccountPasswordPolicy
+            Effect: Allow
+            Action: [iam:GetAccountPasswordPolicy, iam:ListVirtualMFADevices]
+            Resource: "*"
+          # ----- 배포 단계: Lambda + API Gateway + 스케줄 -----
+          - Sid: LambdaManage
+            Effect: Allow
+            Action:
+              - lambda:CreateFunction
+              - lambda:UpdateFunctionCode
+              - lambda:UpdateFunctionConfiguration
+              - lambda:GetFunction
+              - lambda:GetFunctionConfiguration
+              - lambda:GetPolicy
+              - lambda:ListTags
+              - lambda:InvokeFunction
+              - lambda:DeleteFunction
+              - lambda:AddPermission
+              - lambda:RemovePermission
+              - lambda:TagResource
+            Resource: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:bikecast-*"
+          - Sid: LambdaList
+            Effect: Allow
+            Action: [lambda:ListFunctions, lambda:GetAccountSettings]
+            Resource: "*"
+          - Sid: PassLambdaRole
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !GetAtt LambdaExecRole.Arn
+            Condition: { StringEquals: { "iam:PassedToService": lambda.amazonaws.com } }
+          - Sid: SeeRolesInConsole
+            # Lambda 콘솔에서 실행 역할을 고를 때 역할 목록이 필요 (이름만 보임, 수정 권한 없음)
+            Effect: Allow
+            Action: iam:ListRoles
+            Resource: "*"
+          - Sid: ApiGateway
+            # API Gateway ARN에는 API 이름이 들어가지 않아 이름으로 제한할 수 없음 → 이 리전으로 제한
+            Effect: Allow
+            Action: [apigateway:GET, apigateway:POST, apigateway:PUT, apigateway:PATCH, apigateway:DELETE]
+            Resource: !Sub "arn:aws:apigateway:${AWS::Region}::/*"
+          - Sid: BatchSchedule
+            Effect: Allow
+            Action: [events:PutRule, events:PutTargets, events:RemoveTargets, events:DeleteRule,
+                     events:DescribeRule, events:DisableRule, events:EnableRule, events:ListTargetsByRule]
+            Resource: !Sub "arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/bikecast-*"
+          - Sid: SeoulApiKeyManage
+            Effect: Allow
+            Action: [secretsmanager:CreateSecret, secretsmanager:PutSecretValue,
+                     secretsmanager:DescribeSecret, secretsmanager:DeleteSecret, secretsmanager:TagResource]
+            Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bikecast/*"
+          - Sid: SecretsList
+            Effect: Allow
+            Action: secretsmanager:ListSecrets
+            Resource: "*"
+
+  # ---------- 월 예산 알림 ----------
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: bikecast-monthly
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: { Amount: !Ref MonthlyBudgetUsd, Unit: USD }
+      NotificationsWithSubscribers:
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 50, ThresholdType: PERCENTAGE }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref BudgetEmail }]
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref BudgetEmail }]
+        - Notification: { NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE }
+          Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref BudgetEmail }]
+
+Outputs:
+  BucketName: { Value: !Ref DataBucket }
+  SageMakerExecRoleArn: { Value: !GetAtt SageMakerExecRole.Arn }
+  TeamGroupName: { Value: !Ref TeamGroup }
+  LambdaExecRoleArn: { Value: !GetAtt LambdaExecRole.Arn }

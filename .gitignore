@@ -2,9 +2,11 @@ data/
 model_tmp/
 *.tar.gz
 .env
-infra/
+infra/*params*.json
 .venv
 docs/
 raw/
 .DS_Store
+__pycache__/
 manifest_h*.json
+__pycache__/

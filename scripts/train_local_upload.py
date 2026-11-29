@@ -2,7 +2,7 @@
 
 사용법:
   python scripts/train_local_upload.py <processed_dir> <bucket> [dataset_version=v1] [--no-upload]
-  예) python scripts/train_local_upload.py data/processed/v1 bikecast-ttareureung-2026 v1
+  예) python scripts/train_local_upload.py data/processed/v1 <BUCKET> v1
       python scripts/train_local_upload.py data/processed/v1 - v1 --no-upload   # 업로드 없이 시험
 
 언제 쓰나:
