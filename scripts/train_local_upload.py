@@ -78,10 +78,22 @@ def main():
         y = te[f"y_h{k}"]
         pred = np.clip(now + bst.predict(xgb.DMatrix(x)), 0, None)
         zero = y == 0
-        metrics = {"mae": float(np.abs(pred - y).mean()),
-                   "mae_naive_persistence": float(np.abs(now - y).mean()),
-                   "mae_lastweek": float(np.abs(te[f"parked_lastweek_h{k}"] - y).mean()),
-                   "zero_recall": float(((np.round(pred) <= 0) & zero).sum() / max(zero.sum(), 1))}
+        lw = te[f"parked_lastweek_h{k}"]
+        lw_valid = lw.notna()
+        mae = float(np.abs(pred - y).mean())
+        mae_naive = float(np.abs(now - y).mean())
+        mae_lw = float(np.abs(lw[lw_valid] - y[lw_valid]).mean())
+        metrics = {
+            "mae": mae,
+            "rmse": float(np.sqrt(np.mean((pred - y) ** 2))),
+            "mae_naive_persistence": mae_naive,
+            "rmse_naive_persistence": float(np.sqrt(np.mean((now - y) ** 2))),
+            "mae_lastweek": mae_lw,
+            "rmse_lastweek": float(np.sqrt(np.mean((lw[lw_valid] - y[lw_valid]) ** 2))),
+            "improvement_vs_lastweek_pct": round((1.0 - mae / mae_lw) * 100.0, 2),
+            "improvement_vs_persistence_pct": round((1.0 - mae / mae_naive) * 100.0, 2),
+            "zero_recall": float(((np.round(pred) <= 0) & zero).sum() / max(int(zero.sum()), 1)),
+        }
 
         # SageMaker와 같은 형식으로 묶기: model.tar.gz 안에 xgboost-model
         os.makedirs("model_tmp", exist_ok=True)
