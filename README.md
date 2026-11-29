@@ -1,43 +1,189 @@
-# BikeCast – 따릉이 잔여 대수 예측 (팀 따르릉)
+# BikeCast - 성북구 공공자전거(따릉이) 잔여 대수 예측 서비스
 
-## 데이터
-| 파일 | 내용 | S3 위치 |
-|---|---|---|
-| seongbuk_parked_202507_202512.csv | 성북구 81개 대여소, 시간별 주차·대여 특징과 1~3시간 뒤 타겟 | s3://<BUCKET>/raw/2025H2/ |
-| OBS_ASOS_TIM_*.csv | 기상청 ASOS 서울(108) 시간별 관측 | s3://<BUCKET>/raw/2025H2/ |
+> 클라우드컴퓨팅 학기 프로젝트 (팀 **따르릉**: 이승우 · 정한솔)
 
-분할: train 7~10월 / validation 11월 / test 12월 (시간 순서)
+**BikeCast**는 서울시 성북구 81개 공공자전거 대여소를 대상으로 시간대·요일·기상 조건과 이용 이력을 결합하여 **1~3시간 뒤 실시간 예상 잔여 주차 대수**와 **다음 날 24시간 시간대별 배치 예측**을 제공하는 AWS 기반 서버리스 AI 예측 서비스입니다.
 
-## 실행 순서
+- **운영자(재배치 담당)**: 고갈 위험(`low < 4대`) 대여소를 사전에 파악하여 보충 우선순위 판단에 활용합니다.
+- **일반 이용자**: 목표 시각의 대여소별 예상 잔여 자전거 수준(`low` / `normal` / `high`)을 사전에 조회합니다.
+
+---
+
+## 1. 시스템 아키텍처
+
+모든 클라우드 리소스는 **AWS 서울 리전(`ap-northeast-2`)** 에 배포되며, 실시간 추론 경로와 일일 배치 조회 경로를 분리하여 운영합니다.
+
+```mermaid
+flowchart LR
+    UI["Web UI (web/)"] -->|"POST /predict"| APIGW["API Gateway"]
+    UI -->|"GET /forecasts/{station_id}"| APIGW
+
+    APIGW --> PredictFn["Lambda: bikecast-predict-api"]
+    APIGW --> GetFn["Lambda: bikecast-get-forecasts"]
+
+    EB["EventBridge Schedule"] --> BatchFn["Lambda: bikecast-batch-forecast"]
+
+    PredictFn -->|"TargetModel h1, h2, h3"| MME["SageMaker Multi-Model Endpoint (bikecast-endpoint)"]
+    BatchFn -->|"Batch CSV (h1)"| MME
+
+    PredictFn -->|"실시간 거치 대수"| SeoulAPI["서울 열린데이터광장 API"]
+    PredictFn -->|"API Key 조회"| SM["Secrets Manager"]
+    PredictFn -->|"프로파일 캐시"| S3["Amazon S3 (raw / processed / models)"]
+    BatchFn --> S3
+    GetFn --> S3
+    MME --> S3
+
+    PredictFn -->|"요청 및 오류 기록"| ReqDDB["DynamoDB: bikecast-requests"]
+    BatchFn -->|"24시간 예측 적재"| FcDDB["DynamoDB: bikecast-forecasts"]
+    GetFn -->|"파티션+정렬키 Query"| FcDDB
+
+    PredictFn --> CW["CloudWatch Logs & Metrics"]
+    BatchFn --> CW
+    GetFn --> CW
+```
+
+---
+
+## 2. 데이터셋 및 AI 모델
+
+### 2.1 데이터 구성 및 분할 (`dataset_version = v1`)
+- **대상 범위**: 서울시 성북구 81개 따릉이 대여소, 2025년 하반기(2025.07 ~ 2025.12, 1시간 단위 격자)
+- **원천 데이터**: 서울 열린데이터광장 공공자전거 시간대별 대여가능 수량·이용정보, 기상청 ASOS 서울(108) 시간별 관측자료 (개인식별정보 미포함)
+- **시간 순서 분할 (총 355,965행)**:
+  - **Train**: 2025-07 ~ 2025-10 (`238,328`행)
+  - **Validation**: 2025-11 (`57,940`행, 조기 종료 기준)
+  - **Test**: 2025-12 (`59,697`행, 최종 성능 보고 구간)
+
+### 2.2 피처 설계 및 미래 정보 누출(Leakage) 방지
+- **예측 대상**: `delta_hk = y_hk - parked_now` (`k = 1, 2, 3`시간 뒤 변화량 학습 후 `max(0, parked_now + pred_delta)` 복원)
+- **입력 피처 (24개)**:
+  - 현재 및 과거 주차 대수(`parked_now`, `parked_lag1~3`, `parked_chg_1h`, `parked_chg_3h`, `parked_mean_24h`)
+  - 완료된 과거 구간 대여량(`rentals_lag1`, `rentals_last3h`, `rentals_24h`, `abs_chg_7d`) — 요청 시각 `t`의 미완료 구간 대여량은 제외
+  - 달력·공휴일 피처(`hour`, `dow`, `is_weekend`, `is_holiday`, `target_hour_hk`, `target_holiday_hk`)
+  - 요청 시점 기상 관측·시나리오(`temp`, `rain`, `wind`, `humidity`)
+  - 대여소 고유 특성(`station_code`, `Train` 구간에서만 산출한 `station_mean_parked`, 목표 시각 168시간 전 `parked_lastweek_hk`)
+- **잔여 수준(`level`) 구간 정의**: `Train` 데이터 분포 분위수(`q33 = 4.0`, 중앙값 `9.0`, `q67 = 15.0`) 기준
+  - `low` (`< 4.0`대): 부족 (재배치 보충 필요)
+  - `normal` (`4.0 ~ 15.0`대 미만): 보통
+  - `high` (`>= 15.0`대): 여유
+
+### 2.3 테스트 구간(2025-12) 평가 결과
+SageMaker 내장 XGBoost(`1.7-1`, `reg:absoluteerror`)로 학습한 `bikecast-h{1,2,3}-v1-20261128-1455` 모델의 12월 테스트(`59,697`행) 성적입니다.
+
+| 예측 시점 | 모델 MAE | 모델 RMSE | 전주 동시간대 MAE / RMSE | 전주 기준선 대비 MAE 개선율 | 현재값 유지 MAE / RMSE | 0대 고갈 재현율 (`zero_recall`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **+1시간 (`h1`)** | **0.771** | **1.576** | 5.827 / 8.025 | **86.77%** | 0.767 / 1.578 | **84.3%** |
+| **+2시간 (`h2`)** | **1.215** | **2.119** | 5.823 / 8.019 | **79.13%** | 1.196 / 2.257 | **70.0%** |
+| **+3시간 (`h3`)** | **1.490** | **2.511** | 5.818 / 8.013 | **74.39%** | 1.546 / 2.777 | **59.8%** |
+
+- **성능 분석**: 수행계획서 기준선인 전주 동시간대(`parked_lastweek`) 대비 전 구간에서 **74.4% ~ 86.8%의 MAE 감소**(목표 15% 이상 대폭 달성)를 기록했습니다. 겨울철(12월) 특성상 1~2시간 내 변동이 0인 정체 시간대가 많아 단순 현재값 유지(`persistence`)의 평균 절대 오차도 낮게 나타나지만, 급격한 유출입이 발생하는 시간대의 큰 오차를 반영하는 **RMSE 기준으로는 `h1`, `h2`, `h3` 전 구간에서 모델이 현재값 유지 기준선보다 낮은 오차**를 보이며, 3시간 뒤(`h3`)에서는 MAE와 RMSE 모두 현재값 유지 기준선을 앞섭니다.
+
+---
+
+## 3. 클라우드 보안 · 운영 · 비용 설계
+
+- **최소 권한 IAM 분리 (`infra/team-setup.yaml`)**:
+  - `bikecast-sagemaker-exec-role`: 프로젝트 전용 S3 버킷과 SageMaker 로그/ECR 이미지만 접근 허용
+  - `bikecast-lambda-exec-role`: `bikecast-endpoint` 추론 호출, 지정된 DynamoDB 2개 테이블(`bikecast-requests`, `bikecast-forecasts`), S3 `processed/*` 읽기, `bikecast/seoul-api-key` 비밀값 조회만 허용
+- **비밀정보 보호**: AWS 자격 증명과 서울시 Open API 인증키는 저장소에 포함하지 않으며, 런타임에 AWS Secrets Manager에서 로드합니다.
+- **멀티 모델 엔드포인트(MME) 기반 비용 절감**: `h1`, `h2`, `h3` 세 모델을 엔드포인트 3개로 띄우는 대신 `bikecast-endpoint` 단일 인스턴스에 통합 배포하여 시간당 서빙 비용을 **1/3로 절감**하고, 시연·시험 종료 직후 `scripts/delete_endpoint.py`로 즉시 삭제합니다. AWS Budgets 월 예산 임계치 알림(50%, 100%)을 함께 적용합니다.
+- **버전 추적 및 관측성**: 모든 API 요청과 오류(`404 STATION_NOT_FOUND` 포함)에 서버 생성 `request_id`, `dataset_version`, `model_version`, `latency_ms`를 부여해 DynamoDB와 CloudWatch 단일 라인 JSON 로그에 동일하게 남깁니다.
+
+---
+
+## 4. 저장소 구조
+
+```text
+bikecast/
+├── infra/
+│   └── team-setup.yaml              # CloudFormation 공용 인프라 템플릿 (S3, DynamoDB, IAM, Budget)
+├── scripts/
+│   ├── filter_seongbuk.py           # 원본 이용이력에서 성북구 81개 대여소 추출
+│   ├── build_dataset_v1.py          # 시간 격자 집계 및 누출 방지 피처·타겟 생성
+│   ├── prepare_data.py              # 기상 결합 및 SageMaker 학습/검증/테스트 CSV 분할
+│   ├── build_station_profiles.py    # 서빙용 대여소 프로파일(station_profiles.json) 추출
+│   ├── local_baseline.py            # 로컬 기준 성능 검증
+│   ├── train_sagemaker.py           # SageMaker 내장 XGBoost 학습 작업 실행 (h1~h3)
+│   ├── train_local_upload.py        # 학습 할당량 제한 대비 로컬 동일 설정 학습·S3 업로드 대체 경로
+│   ├── evaluate.py                  # 테스트 구간 평가(MAE, RMSE, 기준선 비교) 및 manifest 생성
+│   ├── deploy_endpoint.py           # 멀티 모델 엔드포인트 배포, 워밍업 호출 검증, 증빙 기록
+│   ├── delete_endpoint.py           # 과금 방지를 위한 엔드포인트·설정·모델 일괄 정리 및 증빙 기록
+│   ├── test_predict_api_local.py    # 실시간 예측 Lambda 과금 없는 로컬 단위 시험
+│   └── test_forecasts_local.py      # 배치 생성·조회 Lambda 과금 없는 로컬 통합 시험
+├── lambda/
+│   ├── README.md                    # API 입출력 계약, 오류 코드, DynamoDB/로그 상세 명세
+│   ├── predict_api/lambda_function.py     # POST /predict 핸들러 (bikecast-predict-api)
+│   ├── get_forecasts/lambda_function.py   # GET /forecasts/{station_id} 핸들러 (bikecast-get-forecasts)
+│   └── batch_forecast/lambda_function.py  # 일일 24시간 배치 예측 적재 핸들러 (bikecast-batch-forecast)
+└── web/
+    ├── README.md                    # Web UI 실행 및 시연 가이드
+    ├── index.html                   # 실시간·배치 예측 대시보드 화면
+    ├── styles.css                   # 대시보드 스타일
+    ├── stations.js                  # 성북구 81개 대여소 목록 및 시간대 기준치
+    └── app.js                       # API Gateway 연동 및 오프라인 데모 시뮬레이션 로직
+```
+
+- 상세 API 스키마 및 Lambda 배포 명세: [lambda/README.md](lambda/README.md)
+- 대시보드 실행 및 시연 안내: [web/README.md](web/README.md)
+
+---
+
+## 5. 재현 및 실행 순서
+
+### 5.1 데이터 전처리 및 S3 업로드
 ```bash
 pip install pandas xgboost boto3
-# 1) 전처리 (로컬에서 실행, 수 초)
+
+# 1) 학습용 데이터셋 분할 및 대여소 서빙 프로파일 생성
 python scripts/prepare_data.py raw/seongbuk_parked_202507_202512.csv raw/OBS_ASOS_TIM.csv data/processed/v1
-# 2) (선택) 로컬 기준 성능 확인
-python scripts/local_baseline.py data/processed/v1
-# 3) S3 업로드
+python3 scripts/build_station_profiles.py data/processed/v1
+
+# 2) S3 업로드
 aws s3 cp raw/ s3://<BUCKET>/raw/2025H2/ --recursive
 aws s3 cp data/processed/v1/ s3://<BUCKET>/processed/v1/ --recursive
-# 4) SageMaker 학습 (h1, h2, h3 세 개 Job, 할당량 1대라 순서대로)
-#    이 계정은 ml.m5.large 학습 할당량이 0 → 할당량이 있는 온디맨드 GPU로 학습 (v1 모델은 ml.g5.8xlarge)
+```
+
+### 5.2 모델 학습 및 테스트 평가
+```bash
+# SageMaker 학습 (h1, h2, h3 순차 실행)
 python scripts/train_sagemaker.py <BUCKET> arn:aws:iam::<ACCOUNT_ID>:role/bikecast-sagemaker-exec-role v1 ml.g5.8xlarge
-#    (대체 경로) SageMaker 학습이 막히면 같은 설정으로 로컬 학습 후 S3에 업로드
+
+# (대체 경로) 할당량 제한 시 로컬 동일 하이퍼파라미터 학습 후 S3 업로드
 python scripts/train_local_upload.py data/processed/v1 <BUCKET> v1
-# 5) 모델 내려받아 테스트 평가 + manifest 생성
+
+# 모델 아티팩트 다운로드 및 2025-12 테스트 평가(MAE, RMSE, manifest 생성)
 aws s3 cp s3://<BUCKET>/models/<JOB_NAME>/output/model.tar.gz .
 python scripts/evaluate.py model.tar.gz data/processed/v1 1 <JOB_NAME> v1
 aws s3 cp manifest_h1.json s3://<BUCKET>/models/<JOB_NAME>/manifest.json
 ```
 
-## 모델 정의
-- 예측 대상: `delta_hk` = k시간 뒤 주차 대수 − 현재 주차 대수 → 최종값 = 현재 + 예측(0 미만은 0)
-- 특징: 현재·과거 주차 대수, 최근 대여량, 시간·요일·공휴일, 요청 시점 기상, 대여소 평균, 최근 24시간·7일 활동량, 지난주 같은 시간 주차 대수
-- 미래 정보 누출 방지: 모든 특징은 요청 시점까지의 값만 사용
+### 5.3 서빙 엔드포인트 및 Lambda 배포 · 로컬 시험
+```bash
+# 과금 없는 Lambda 로컬 정상·오류(200/400/404/503/CORS) 단위 시험
+python3 scripts/test_predict_api_local.py
+python3 scripts/test_forecasts_local.py
 
-## 버전 규칙
-- dataset_version: processed/v{n} (전처리 코드나 원본이 바뀌면 n 증가)
-- model_version: SageMaker Training Job 이름 (bikecast-h{k}-v{n}-YYYYMMDD-HHMM)
-- 각 모델 폴더의 manifest.json에 데이터 버전, 모델 해시, Git 커밋, 테스트 지표 기록
+# Lambda 업로드용 ZIP 패키징 (외부 레이어 불필요)
+zip -j predict_api.zip lambda/predict_api/lambda_function.py
+zip -j get_forecasts.zip lambda/get_forecasts/lambda_function.py
+zip -j batch_forecast.zip lambda/batch_forecast/lambda_function.py
 
-## 비밀정보
-AWS 키는 저장소에 올리지 않습니다. 각자 `aws configure sso` 또는 `aws configure`로 로컬에 설정합니다.
+# 시연·시험 시 멀티 모델 엔드포인트 배포 및 종료 직후 즉시 삭제
+python scripts/deploy_endpoint.py <BUCKET> arn:aws:iam::<ACCOUNT_ID>:role/bikecast-sagemaker-exec-role v1-20261128-1455
+python scripts/delete_endpoint.py
+```
+
+### 5.4 Web UI 실행
+```bash
+python3 -m http.server 8000 -d web
+# 브라우저에서 http://localhost:8000 접속 후 상단에 API Gateway URL 입력 (미입력 시 데모 시뮬레이션 동작)
+```
+
+---
+
+## 6. 팀원 및 역할 분담
+
+| 이름 | 담당 영역 | 주요 수행 내용 |
+|---|---|---|
+| **정한솔** | AI · API · Web UI | XGBoost `h1~h3` 모델 학습·평가(`MAE`/`RMSE`), API 계약 정의, 실시간·배치 Lambda 구현, Web UI 대시보드, 정상·오류(`404`) 시연 검증 |
+| **이승우** | 데이터 · 클라우드 · 운영 | 성북구 데이터셋(`v1`) 구축, CloudFormation 공용 인프라·최소 권한 IAM 설계, 멀티 모델 엔드포인트 배포·자원 삭제 자동화, API Gateway·모니터링·비용 관리 |
