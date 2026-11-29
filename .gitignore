@@ -4,3 +4,7 @@ model_tmp/
 .env
 infra/
 .venv
+docs/
+raw/
+.DS_Store
+manifest_h*.json
