@@ -235,8 +235,11 @@ aws s3 cp data/processed/v1/station_profiles.json s3://<BUCKET>/processed/v1/sta
 
 # 2) 과금 없는 로컬 정상·오류(200/400/404/503/CORS) 단위 시험
 python3 scripts/test_predict_api_local.py
+python3 scripts/test_forecasts_local.py
 
 # 3) AWS Lambda 업로드용 ZIP 생성 (외부 패키지 불필요)
 zip -j predict_api.zip lambda/predict_api/lambda_function.py
+zip -j get_forecasts.zip lambda/get_forecasts/lambda_function.py
+zip -j batch_forecast.zip lambda/batch_forecast/lambda_function.py
 ```
 
