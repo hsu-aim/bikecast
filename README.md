@@ -18,8 +18,11 @@ python scripts/local_baseline.py data/processed/v1
 # 3) S3 업로드
 aws s3 cp raw/ s3://<BUCKET>/raw/2025H2/ --recursive
 aws s3 cp data/processed/v1/ s3://<BUCKET>/processed/v1/ --recursive
-# 4) SageMaker 학습 (h1, h2, h3 세 개 Job)
-python scripts/train_sagemaker.py <BUCKET> arn:aws:iam::<ACCOUNT_ID>:role/bikecast-sagemaker-exec-role v1
+# 4) SageMaker 학습 (h1, h2, h3 세 개 Job, 할당량 1대라 순서대로)
+#    이 계정은 ml.m5.large 학습 할당량이 0 → 할당량이 있는 온디맨드 GPU로 학습 (v1 모델은 ml.g5.8xlarge)
+python scripts/train_sagemaker.py <BUCKET> arn:aws:iam::<ACCOUNT_ID>:role/bikecast-sagemaker-exec-role v1 ml.g5.8xlarge
+#    (대체 경로) SageMaker 학습이 막히면 같은 설정으로 로컬 학습 후 S3에 업로드
+python scripts/train_local_upload.py data/processed/v1 <BUCKET> v1
 # 5) 모델 내려받아 테스트 평가 + manifest 생성
 aws s3 cp s3://<BUCKET>/models/<JOB_NAME>/output/model.tar.gz .
 python scripts/evaluate.py model.tar.gz data/processed/v1 1 <JOB_NAME> v1
