@@ -1,6 +1,7 @@
 data/
 model_tmp/
 *.tar.gz
+*.zip
 .env
 infra/*params*.json
 .venv

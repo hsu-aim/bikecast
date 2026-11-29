@@ -223,3 +223,20 @@ Lambda는 매 요청 종료 시 아래 형식의 한 줄 JSON을 표준 출력�
 | `REQUESTS_TABLE` | `bikecast-requests` | 실시간 요청 기록 DynamoDB 테이블 |
 | `FORECASTS_TABLE` | `bikecast-forecasts` | 배치 예측 조회 DynamoDB 테이블 |
 | `SEOUL_SECRET_ID` | `bikecast/seoul-api-key` | 서울시 실시간 따릉이 API 키 시크릿 이름 |
+
+---
+
+## 7. 프로파일 업로드 · 로컬 시험 · 패키징 절차
+
+```bash
+# 1) 성북구 81개 대여소 프로파일 생성 및 S3 업로드
+python3 scripts/build_station_profiles.py data/processed/v1
+aws s3 cp data/processed/v1/station_profiles.json s3://<BUCKET>/processed/v1/station_profiles.json
+
+# 2) 과금 없는 로컬 정상·오류(200/400/404/503/CORS) 단위 시험
+python3 scripts/test_predict_api_local.py
+
+# 3) AWS Lambda 업로드용 ZIP 생성 (외부 패키지 불필요)
+zip -j predict_api.zip lambda/predict_api/lambda_function.py
+```
+
