@@ -29,6 +29,12 @@ def build_profiles(processed_dir: Path) -> dict:
     if not meta_path.exists() or not train_path.exists():
         raise FileNotFoundError(f"필수 파일이 없습니다: {meta_path} 또는 {train_path}")
 
+    names_path = Path(__file__).resolve().parent / "seongbuk_stations.json"
+    station_info_map: dict = {}
+    if names_path.exists():
+        with open(names_path, encoding="utf-8") as nf:
+            station_info_map = json.load(nf)
+
     with open(meta_path, encoding="utf-8") as f:
         meta = json.load(f)
 
@@ -113,9 +119,12 @@ def build_profiles(processed_dir: Path) -> dict:
             parked_grid.append(p_row)
             rentals_grid.append(r_row)
 
+        meta_info = station_info_map.get(sid) or {}
         stations[sid] = {
             "station_code": int(sid),
-            "station_name": "",
+            "station_name": meta_info.get("name", ""),
+            "address": meta_info.get("address", ""),
+            "rack_count": meta_info.get("rack_count"),
             "station_mean_parked": round(mean_parked, 6),
             "abs_chg_7d": abs_chg_7d,
             "rentals_24h": rentals_24h,
