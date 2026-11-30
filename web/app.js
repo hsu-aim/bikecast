@@ -10,8 +10,16 @@
     apiUrlGroup: document.getElementById("apiUrlGroup"),
     apiBaseUrl: document.getElementById("apiBaseUrl"),
     saveUrlBtn: document.getElementById("saveUrlBtn"),
+    stationCountPill: document.getElementById("stationCountPill"),
+    toggleModeList: document.getElementById("toggleModeList"),
+    toggleModeManual: document.getElementById("toggleModeManual"),
+    stationListPane: document.getElementById("stationListPane"),
+    stationManualPane: document.getElementById("stationManualPane"),
     stationSearch: document.getElementById("stationSearch"),
     stationSelect: document.getElementById("stationSelect"),
+    selectedStationInfo: document.getElementById("selectedStationInfo"),
+    stInfoTitle: document.getElementById("stInfoTitle"),
+    stInfoMeta: document.getElementById("stInfoMeta"),
     stationIdInput: document.getElementById("stationIdInput"),
     demo404Btn: document.getElementById("demo404Btn"),
     predictDatetime: document.getElementById("predictDatetime"),
@@ -107,21 +115,80 @@
     return map[src] || src || "-";
   }
 
+  let stationMode = "list"; // "list" | "manual"
+
+  function updateSelectedStationCard(sid) {
+    const st = STATIONS_MAP.get(sid);
+    if (!st) {
+      el.stInfoTitle.textContent = "선택된 성북구 대여소 없음";
+      el.stInfoMeta.textContent = "검색어를 지우거나 다른 이름·번호를 입력해 주세요.";
+      return;
+    }
+    el.stInfoTitle.textContent = `[${st.id}] ${st.name}`;
+    const rackTxt = st.rack_count ? `설치 거치대 ${st.rack_count}대 · ` : "";
+    const addrTxt = st.address ? ` | ${st.address}` : "";
+    el.stInfoMeta.textContent = `${rackTxt}평시 평균 ${st.mean}대${addrTxt}`;
+  }
+
+  function setStationSelectMode(mode) {
+    stationMode = mode;
+    const isList = mode === "list";
+    el.toggleModeList.classList.toggle("active", isList);
+    el.toggleModeList.setAttribute("aria-selected", String(isList));
+    el.toggleModeManual.classList.toggle("active", !isList);
+    el.toggleModeManual.setAttribute("aria-selected", String(!isList));
+    el.stationListPane.classList.toggle("hidden", !isList);
+    el.stationManualPane.classList.toggle("hidden", isList);
+
+    if (isList && el.stationSelect.value) {
+      el.stationIdInput.value = el.stationSelect.value;
+      updateSelectedStationCard(el.stationSelect.value);
+    }
+  }
+
   function renderStationOptions(filterText) {
     const q = String(filterText || "").trim().toLowerCase();
     const currentId = normalizeStationId(el.stationIdInput.value);
     el.stationSelect.innerHTML = "";
 
     const list = DATA.stations.filter(
-      (s) => !q || s.id.includes(q) || String(s.code).includes(q)
+      (s) =>
+        !q ||
+        s.id.includes(q) ||
+        String(s.code).includes(q) ||
+        (s.name && s.name.toLowerCase().includes(q)) ||
+        (s.address && s.address.toLowerCase().includes(q))
     );
+
+    el.stationCountPill.textContent = q ? `검색 ${list.length}개소` : `성북구 ${DATA.stations.length}개소`;
+
+    if (list.length === 0) {
+      const emptyOpt = document.createElement("option");
+      emptyOpt.value = "";
+      emptyOpt.textContent = "일치하는 대여소가 없습니다";
+      el.stationSelect.appendChild(emptyOpt);
+      updateSelectedStationCard("");
+      return;
+    }
+
+    let matchedCurrent = false;
     for (const st of list) {
       const opt = document.createElement("option");
       opt.value = st.id;
-      opt.textContent = `${st.id} (평시 평균 ${st.mean}대)`;
-      if (st.id === currentId) opt.selected = true;
+      opt.textContent = `[${st.id}] ${st.name} (평균 ${st.mean}대)`;
+      if (st.id === currentId) {
+        opt.selected = true;
+        matchedCurrent = true;
+      }
       el.stationSelect.appendChild(opt);
     }
+
+    const chosenId = matchedCurrent ? currentId : list[0].id;
+    el.stationSelect.value = chosenId;
+    if (stationMode === "list") {
+      el.stationIdInput.value = chosenId;
+    }
+    updateSelectedStationCard(chosenId);
   }
 
   function updateTraceBar(httpStatus, body) {
@@ -156,14 +223,21 @@
     el.rawResponsePre.textContent = JSON.stringify(respBody, null, 2);
   }
 
+  function resolveStationName(sid, apiName) {
+    if (apiName) return apiName;
+    const st = STATIONS_MAP.get(sid);
+    return st && st.name ? st.name : "";
+  }
+
   function renderPredictResult(data) {
     el.currentBikeStrip.classList.remove("hidden");
-    const nameSuffix = data.station_name ? ` (${data.station_name})` : "";
+    const stName = resolveStationName(data.station_id, data.station_name);
+    const nameSuffix = stName ? ` · ${stName}` : "";
     el.curStationLabel.textContent = `${data.station_id}${nameSuffix}`;
     el.curRequestTime.textContent = formatShortTime(data.request_datetime);
     el.curParkedNow.textContent = `${Number(data.parked_now).toFixed(1)} 대`;
     el.curParkedSource.textContent = sourceLabel(data.parked_source);
-    el.predictSummaryText.textContent = `대여소 ${data.station_id} 기준 1~3시간 뒤 예상 잔여 주차 대수입니다.`;
+    el.predictSummaryText.textContent = `[${data.station_id}] ${stName || "대여소"} 기준 1~3시간 뒤 예상 잔여 주차 대수입니다.`;
 
     el.horizonGrid.innerHTML = "";
     for (const k of [1, 2, 3]) {
@@ -191,8 +265,10 @@
 
   function renderForecastResult(data) {
     const items = Array.isArray(data.items) ? data.items : [];
+    const stName = resolveStationName(data.station_id, data.station_name);
+    const titleLabel = stName ? `[${data.station_id}] ${stName}` : `대여소 ${data.station_id}`;
     el.metaBatchRunId.textContent = data.batch_run_id || "(적재 이력 없음)";
-    el.forecastSummaryText.textContent = `대여소 ${data.station_id} | 조회일 ${data.date} | 반환 건수 ${items.length}건`;
+    el.forecastSummaryText.textContent = `${titleLabel} | 조회일 ${data.date} | 반환 건수 ${items.length}건`;
 
     if (items.length === 0) {
       el.forecastEmpty.textContent = `${data.date} 날짜에 적재된 배치 예측 데이터가 없습니다. bikecast-batch-forecast 실행 후 다시 조회해 주세요.`;
@@ -310,7 +386,7 @@
       body: {
         request_id: reqId,
         station_id: sid,
-        station_name: "",
+        station_name: st.name || "",
         request_datetime: baseIso,
         parked_now: Math.round(parkedNow * 10) / 10,
         parked_source: parkedSource,
@@ -354,7 +430,7 @@
       body: {
         request_id: reqId,
         station_id: sid,
-        station_name: "",
+        station_name: st.name || "",
         date: dateStr,
         count: 24,
         batch_run_id: `batch-demo-${dateStr.replace(/-/g, "")}`,
@@ -524,6 +600,15 @@
       }, 1200);
     });
 
+    el.toggleModeList.addEventListener("click", () => {
+      setStationSelectMode("list");
+    });
+
+    el.toggleModeManual.addEventListener("click", () => {
+      setStationSelectMode("manual");
+      el.stationIdInput.focus();
+    });
+
     el.stationSearch.addEventListener("input", (e) => {
       renderStationOptions(e.target.value);
     });
@@ -531,6 +616,7 @@
     el.stationSelect.addEventListener("change", () => {
       if (el.stationSelect.value) {
         el.stationIdInput.value = el.stationSelect.value;
+        updateSelectedStationCard(el.stationSelect.value);
       }
     });
 
@@ -557,6 +643,7 @@
     });
 
     el.demo404Btn.addEventListener("click", () => {
+      setStationSelectMode("manual");
       el.stationIdInput.value = "99999";
       runPredict();
     });

@@ -47,28 +47,47 @@
       <section class="control-section">
         <div class="section-head">
           <h2>1. 대여소 선택</h2>
-          <span class="count-pill">성북구 81개소</span>
+          <span class="count-pill" id="stationCountPill">성북구 81개소</span>
         </div>
 
-        <label for="stationSearch">번호 검색 또는 목록 선택</label>
-        <input
-          type="text"
-          id="stationSearch"
-          placeholder="대여소 번호 필터 (예: 1302)"
-          autocomplete="off"
-        />
-        <select id="stationSelect" size="6" aria-label="성북구 대여소 목록"></select>
+        <div class="seg-toggle" role="tablist" aria-label="대여소 입력 방식">
+          <button type="button" id="toggleModeList" class="seg-btn active" role="tab" aria-selected="true">
+            대여소 목록 선택
+          </button>
+          <button type="button" id="toggleModeManual" class="seg-btn" role="tab" aria-selected="false">
+            번호 직접 입력
+          </button>
+        </div>
 
-        <div class="manual-id-box">
-          <label for="stationIdInput">요청 station_id (직접 수정 가능)</label>
-          <div class="inline-row">
-            <input type="text" id="stationIdInput" value="01302" />
-            <button type="button" id="demo404Btn" class="btn btn-danger-outline" title="수행계획서 필수 오류 시연">
-              404 오류 시연 (99999)
-            </button>
+        <!-- 목록 드롭다운 선택 패널 -->
+        <div id="stationListPane">
+          <label for="stationSelect">성북구 대여소 드롭다운 선택</label>
+          <select id="stationSelect" aria-label="성북구 대여소 목록"></select>
+
+          <label for="stationSearch">대여소 이름 / 번호 빠른 검색</label>
+          <input
+            type="text"
+            id="stationSearch"
+            placeholder="예: 한성대, 고려대, 성신여대, 안암, 1302"
+            autocomplete="off"
+          />
+
+          <div class="station-info-card" id="selectedStationInfo">
+            <div class="st-info-title" id="stInfoTitle">-</div>
+            <div class="st-info-meta" id="stInfoMeta">-</div>
           </div>
-          <p class="help-text">미등록 대여소 번호(예: 99999)를 조회하면 404 STATION_NOT_FOUND 응답과 로그 기록을 시연할 수 있습니다.</p>
         </div>
+
+        <!-- 직접 번호 입력 패널 -->
+        <div class="manual-id-box hidden" id="stationManualPane">
+          <label for="stationIdInput">요청 station_id 직접 입력</label>
+          <input type="text" id="stationIdInput" value="01302" placeholder="예: 01302 또는 99999" />
+          <p class="help-text">성북구 목록 외 번호(예: 99999)를 입력하면 404 오류 응답을 시험할 수 있습니다.</p>
+        </div>
+
+        <button type="button" id="demo404Btn" class="btn btn-danger-outline btn-block-sm" title="수행계획서 필수 오류 시연">
+          미등록 대여소(99999) 404 오류 바로 시연
+        </button>
       </section>
 
       <hr class="divider" />
