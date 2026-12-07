@@ -148,6 +148,32 @@ def _num_to_float(val) -> float:
     return float(val)
 
 
+def _convert_weather_dict(raw_w) -> dict[str, float] | None:
+    if not isinstance(raw_w, dict):
+        return None
+    out: dict[str, float] = {}
+    for k in ("temp", "rain", "wind", "humidity"):
+        if raw_w.get(k) is None:
+            return None
+        try:
+            out[k] = round(_num_to_float(raw_w[k]), 2 if k == "rain" else 1)
+        except (TypeError, ValueError):
+            return None
+    return out
+
+
+def _summarize_item_weather(weather_list: list[dict[str, float]]) -> dict[str, float] | None:
+    if not weather_list:
+        return None
+    return {
+        "temp_min": round(min(w["temp"] for w in weather_list), 1),
+        "temp_max": round(max(w["temp"] for w in weather_list), 1),
+        "rain_max": round(max(w["rain"] for w in weather_list), 2),
+        "wind_avg": round(sum(w["wind"] for w in weather_list) / len(weather_list), 1),
+        "humidity_avg": round(sum(w["humidity"] for w in weather_list) / len(weather_list), 1),
+    }
+
+
 def _json_response(status_code: int, body_dict: dict) -> dict:
     return {
         "statusCode": status_code,
@@ -230,14 +256,20 @@ def lambda_handler(event, context):
             err_code = exc.response.get("Error", {}).get("Code", "Unknown")
             raise ApiError(500, "DDB_QUERY_ERROR", f"배치 예측 조회에 실패했습니다: {err_code}") from exc
 
-        items = [
-            {
+        items = []
+        valid_weathers: list[dict[str, float]] = []
+        for row in raw_items:
+            w_dict = _convert_weather_dict(row.get("weather"))
+            if w_dict is not None:
+                valid_weathers.append(w_dict)
+            item_out = {
                 "forecast_datetime": row["forecast_datetime"],
                 "predicted_bikes": round(_num_to_float(row["predicted_bikes"]), 1),
                 "level": row.get("level", "normal"),
             }
-            for row in raw_items
-        ]
+            if w_dict is not None:
+                item_out["weather"] = w_dict
+            items.append(item_out)
 
         latest = raw_items[-1] if raw_items else {}
         resolved_date = date_str or (
@@ -247,6 +279,8 @@ def lambda_handler(event, context):
         model_version = latest.get("model_version") or default_model_version
         rec_dataset_ver = latest.get("dataset_version") or dataset_ver
         inference_source = latest.get("inference_source")
+        weather_source = latest.get("weather_source") or ("default_fallback" if raw_items else None)
+        weather_summary = _summarize_item_weather(valid_weathers)
 
         latency_ms = round((time.perf_counter() - t0) * 1000)
         body = {
@@ -255,8 +289,11 @@ def lambda_handler(event, context):
             "station_name": station_name,
             "date": resolved_date,
             "count": len(items),
+            "forecast_type": "reference_batch",
             "batch_run_id": batch_run_id,
             "inference_source": inference_source,
+            "weather_source": weather_source,
+            "weather_summary": weather_summary,
             "dataset_version": rec_dataset_ver,
             "model_version": model_version,
             "items": items,

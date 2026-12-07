@@ -170,8 +170,8 @@ class FakeBatchSageMakerRuntime:
             )
         lines = Body.split("\n")
         self.calls.append({"EndpointName": EndpointName, "TargetModel": TargetModel, "line_count": len(lines), "lines": lines})
-        # 각 시간대 행마다 -0.4 변화량 반환 시뮬레이션
-        out = "\n".join("-0.4" for _ in lines) + "\n"
+        # 실제 SageMaker XGBoost 1.7-1 다중 행 응답 형식([v1, v2, ...]) 시뮬레이션
+        out = "[" + ", ".join("-0.4" for _ in lines) + "]"
         return {"Body": io.BytesIO(out.encode("utf-8"))}
 
 
@@ -266,6 +266,40 @@ def run_tests() -> int:
     # 6) OPTIONS CORS 응답
     r_opt = get_mod.lambda_handler({"httpMethod": "OPTIONS"}, None)
     assert r_opt["statusCode"] == 200
+
+    # 7) 기상청 단기예보 시간대별 기상 연동 -> 배치 적재 -> 조회 응답 라운드트립 검증
+    orig_fetch_map = batch_mod.fetch_kma_hourly_map
+    batch_mod.fetch_kma_hourly_map = lambda target_date, now_dt: {
+        (target_date.strftime("%Y%m%d"), f"{hr:02d}00"): {
+            "temp": round(-1.0 + hr * 0.3, 1),
+            "rain": 0.5 if hr in (14, 15) else 0.0,
+            "wind": 2.2,
+            "humidity": 54.0,
+        }
+        for hr in range(24)
+    }
+    try:
+        r_kma_batch = batch_mod.lambda_handler(
+            {"date": "2026-12-08", "station_ids": ["01354"], "use_profile_fallback": True},
+            None,
+        )
+        assert r_kma_batch["statusCode"] == 200, r_kma_batch
+        kb_body = json.loads(r_kma_batch["body"])
+        assert kb_body["weather_source"] == "kma_vilage_fcst"
+        assert kb_body["weather_summary"]["rain_max"] == 0.5
+
+        r_kma_get = get_mod.lambda_handler(
+            {"pathParameters": {"station_id": "01354"}, "queryStringParameters": {"date": "2026-12-08"}},
+            None,
+        )
+        assert r_kma_get["statusCode"] == 200
+        kg_body = json.loads(r_kma_get["body"])
+        assert kg_body["forecast_type"] == "reference_batch"
+        assert kg_body["weather_source"] == "kma_vilage_fcst"
+        assert kg_body["weather_summary"]["rain_max"] == 0.5
+        assert kg_body["items"][14]["weather"]["rain"] == 0.5
+    finally:
+        batch_mod.fetch_kma_hourly_map = orig_fetch_map
 
     print("\n=== 배치 적재 및 조회 로컬 검증 통과 요약 ===")
     print("1) 배치 적재 요약:", json.dumps(b_summary, ensure_ascii=False))

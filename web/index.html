@@ -13,7 +13,7 @@
         <span class="brand-badge">BikeCast</span>
         <div>
           <h1>성북구 공공자전거 잔여 대수 예측 서비스</h1>
-          <p class="subtitle">팀 따르릉 | 실시간 1~3시간 예측(POST /predict) 및 24시간 배치 조회(GET /forecasts)</p>
+          <p class="subtitle">팀 따르릉 | 실시간 1~3시간 예측(서울시·기상청 API 연동) 및 24시간 참고 예측 조회</p>
         </div>
       </div>
 
@@ -102,7 +102,8 @@
         <input type="datetime-local" id="predictDatetime" />
 
         <div class="preset-row">
-          <span class="preset-label">날씨 프리셋:</span>
+          <span class="preset-label">기상 입력:</span>
+          <button type="button" class="chip-btn active" data-preset="kma">기상청 API 자동</button>
           <button type="button" class="chip-btn" data-preset="mild">평시 맑음</button>
           <button type="button" class="chip-btn" data-preset="cold">출근 한파</button>
           <button type="button" class="chip-btn" data-preset="rain">우천 시나리오</button>
@@ -111,21 +112,22 @@
         <div class="grid-2">
           <div>
             <label for="optTemp">기온 (°C)</label>
-            <input type="number" id="optTemp" step="0.1" value="8.5" />
+            <input type="number" id="optTemp" step="0.1" value="" placeholder="기상청 자동" />
           </div>
           <div>
             <label for="optRain">강수량 (mm)</label>
-            <input type="number" id="optRain" step="0.1" min="0" value="0.0" />
+            <input type="number" id="optRain" step="0.1" min="0" value="" placeholder="기상청 자동" />
           </div>
           <div>
             <label for="optWind">풍속 (m/s)</label>
-            <input type="number" id="optWind" step="0.1" min="0" value="2.1" />
+            <input type="number" id="optWind" step="0.1" min="0" value="" placeholder="기상청 자동" />
           </div>
           <div>
             <label for="optHumidity">습도 (%)</label>
-            <input type="number" id="optHumidity" step="1" min="0" max="100" value="55" />
+            <input type="number" id="optHumidity" step="1" min="0" max="100" value="" placeholder="기상청 자동" />
           </div>
         </div>
+        <p class="help-text">비워두면 서버(Lambda)가 기상청 단기예보 API(성북구 격자 61, 127) 값을 자동 조회합니다.</p>
 
         <label for="optParkedNow">현재 주차 대수 직접 지정 (선택)</label>
         <input
@@ -145,15 +147,16 @@
 
       <section class="control-section">
         <div class="section-head">
-          <h2>3. 시간대별 배치 조회</h2>
+          <h2>3. 시간대별 참고 예측 조회</h2>
           <span class="route-pill">GET /forecasts</span>
         </div>
 
         <label for="forecastDate">조회 날짜 (YYYY-MM-DD)</label>
         <input type="date" id="forecastDate" />
+        <p class="help-text">사전 배치(요일·시간대 평균 재고 + 기상 예보)로 산출된 참고용 24시간 추이를 조회합니다.</p>
 
         <button type="button" id="runForecastBtn" class="btn btn-accent btn-block">
-          24시간 배치 예측 결과 조회
+          24시간 참고 예측 결과 조회
         </button>
       </section>
     </aside>
@@ -226,6 +229,14 @@
             <span class="strip-label">현재 대수 출처</span>
             <span class="source-pill" id="curParkedSource">-</span>
           </div>
+          <div class="strip-wide">
+            <span class="strip-label">적용 기상 조건 (기온 · 강수 · 풍속 · 습도)</span>
+            <strong id="curWeatherSummary">-</strong>
+          </div>
+          <div>
+            <span class="strip-label">기상 데이터 출처</span>
+            <span class="source-pill" id="curWeatherSource">-</span>
+          </div>
         </div>
 
         <div class="horizon-grid" id="horizonGrid">
@@ -247,18 +258,40 @@
         </div>
       </section>
 
-      <!-- 24시간 배치 예측 차트 및 테이블 영역 -->
+      <!-- 24시간 배치 참고 예측 차트 및 테이블 영역 -->
       <section class="panel result-card">
         <div class="card-header">
           <div>
-            <h2>시간대별 배치 예측 조회 (00시~23시)</h2>
+            <div class="title-with-badge">
+              <h2>시간대별 참고 예측 조회 (00시~23시)</h2>
+              <span class="ref-badge">사전 배치 · 참고 예측</span>
+            </div>
             <p class="card-desc" id="forecastSummaryText">
-              EventBridge 배치로 DynamoDB(bikecast-forecasts)에 사전 저장된 24시간 예측 결과를 조회합니다.
+              대여소 요일·시간대 평균 재고 프로파일과 기상청 단기예보를 결합해 사전 적재한 24시간 참고 예측입니다. 직전 실측 재고가 반영된 단기 의사결정은 상단 실시간 예측을 활용해 주세요.
             </p>
           </div>
           <div class="batch-meta">
             <span class="strip-label">batch_run_id:</span>
             <code id="metaBatchRunId">-</code>
+          </div>
+        </div>
+
+        <div class="current-strip batch-strip hidden" id="batchContextStrip">
+          <div>
+            <span class="strip-label">예측 구분</span>
+            <span class="source-pill source-ref">사전 배치 참고 예측</span>
+          </div>
+          <div>
+            <span class="strip-label">추론 모델 출처</span>
+            <span class="source-pill" id="batchInferenceSource">-</span>
+          </div>
+          <div>
+            <span class="strip-label">기상 데이터 출처</span>
+            <span class="source-pill" id="batchWeatherSource">-</span>
+          </div>
+          <div class="strip-wide">
+            <span class="strip-label">적용 기상 요약 (24시간)</span>
+            <strong id="batchWeatherSummary">-</strong>
           </div>
         </div>
 
@@ -274,8 +307,9 @@
               <thead>
                 <tr>
                   <th>목표 시각 (KST)</th>
-                  <th>예상 잔여 대수</th>
+                  <th>예상 잔여 대수 (참고)</th>
                   <th>수준 (level)</th>
+                  <th>적용 기상 (기온 / 강수)</th>
                   <th>운영 판단 가이드</th>
                 </tr>
               </thead>

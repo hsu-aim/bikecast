@@ -130,10 +130,10 @@ Resources:
                 Effect: Allow
                 Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:Query, dynamodb:BatchWriteItem]
                 Resource: [!GetAtt RequestsTable.Arn, !GetAtt ForecastsTable.Arn]
-              - Sid: SeoulApiKey
+              - Sid: ProjectApiSecrets
                 Effect: Allow
                 Action: secretsmanager:GetSecretValue
-                Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bikecast/seoul-api-key-*"
+                Resource: !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:bikecast/*"
               - Sid: StationList
                 Effect: Allow
                 Action: s3:GetObject

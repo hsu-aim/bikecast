@@ -18,7 +18,7 @@ BikeCast 서빙 계층(API Gateway + AWS Lambda + SageMaker Multi-Model Endpoint
 | SageMaker 엔드포인트 | `bikecast-endpoint` | 멀티 모델 엔드포인트 (`h1`, `h2`, `h3` 통합) |
 | 요청 이력 테이블 | `bikecast-requests` | PK: `request_id` (String) |
 | 배치 예측 테이블 | `bikecast-forecasts` | PK: `station_id` (String), SK: `forecast_datetime` (String) |
-| 서울시 API 비밀값 | `bikecast/seoul-api-key` | AWS Secrets Manager |
+| 외부 API 비밀값 | `bikecast/seoul-api-key`, `bikecast/kma-api-key` | AWS Secrets Manager (단일 시크릿 JSON 통합 저장 지원) |
 | 대여소 프로파일 | `s3://<BUCKET>/processed/v1/station_profiles.json` | 성북구 81개 대여소 목록 및 시간대별 기준 피처 |
 
 ---
@@ -72,10 +72,10 @@ BikeCast 서빙 계층(API Gateway + AWS Lambda + SageMaker Multi-Model Endpoint
 |---|---|---|---|
 | `station_id` | 필수 | `string` | 성북구 대여소 번호 (예: `"01302"` 또는 `"1302"`). 미등록 번호는 `404` |
 | `datetime` | 선택 | `string` | 기준 시각(ISO-8601). 생략 시 서버 현재 시각(KST) |
-| `options.temp` | 선택 | `number` | 기온(°C). 생략 시 대여소·시간대 기준값 또는 기본값(`10.0`) |
-| `options.rain` | 선택 | `number` | 강수량(mm). 생략 시 `0.0` |
-| `options.wind` | 선택 | `number` | 풍속(m/s). 생략 시 `2.0` |
-| `options.humidity` | 선택 | `number` | 습도(%). 생략 시 `60.0` |
+| `options.temp` | 선택 | `number \| null` | 기온(°C). 생략/`null` 시 기상청 초단기실황·단기예보 API(성북구 격자 `61, 127`) 자동 조회, 장애 시 기본값(`10.0`) 폴백 |
+| `options.rain` | 선택 | `number \| null` | 1시간 강수량(mm). 생략/`null` 시 기상청 API 자동 조회 (`"강수없음"` -> `0.0`, `"1mm 미만"` -> `0.5` 등 자동 변환), 장애 시 `0.0` |
+| `options.wind` | 선택 | `number \| null` | 풍속(m/s). 생략/`null` 시 기상청 API 자동 조회, 장애 시 `2.0` |
+| `options.humidity` | 선택 | `number \| null` | 습도(%). 생략/`null` 시 기상청 API 자동 조회, 장애 시 `60.0` |
 | `options.parked_now` | 선택 | `number \| null` | 직접 지정 시 해당 현재 주차 대수로 시나리오 예측 수행 (`source="user_override"`). 생략/`null`이면 서울시 실시간 API 조회 (`source="seoul_realtime_api"`), API 미연결·장애 시 대여소 시간대 평균으로 대체 (`source="station_profile_fallback"`) |
 
 #### 정상 응답 (`200 OK`)
@@ -87,6 +87,13 @@ BikeCast 서빙 계층(API Gateway + AWS Lambda + SageMaker Multi-Model Endpoint
   "request_datetime": "2026-11-29T18:00:00+09:00",
   "parked_now": 4.0,
   "parked_source": "seoul_realtime_api",
+  "weather": {
+    "temp": 8.5,
+    "rain": 0.0,
+    "wind": 2.3,
+    "humidity": 55.0
+  },
+  "weather_source": "kma_ultra_srt_ncst",
   "predictions": {
     "h1": {
       "horizon_h": 1,
@@ -124,9 +131,9 @@ BikeCast 서빙 계층(API Gateway + AWS Lambda + SageMaker Multi-Model Endpoint
 
 ---
 
-### 4.2 배치 예측 조회: `GET /forecasts/{station_id}`
+### 4.2 배치 참고 예측 조회: `GET /forecasts/{station_id}`
 
-EventBridge 스케줄로 사전 생성되어 `bikecast-forecasts` 테이블에 적재된 시간대별 예측 결과를 반환합니다.
+EventBridge 스케줄(또는 수동 배치 실행)로 사전 생성되어 `bikecast-forecasts` 테이블에 적재된 24시간 참고 예측 결과를 반환합니다. 배치 생성 시 목표 날짜가 단기예보 범위 내이면 기상청 단기예보 API(`getVilageFcst`)의 시간대별 예보값을 반영합니다.
 
 #### 요청 파라미터
 - **Path**: `station_id` (필수, 성북구 81개 외 대여소는 `404`)
@@ -138,16 +145,32 @@ EventBridge 스케줄로 사전 생성되어 `bikecast-forecasts` 테이블에 �
   "request_id": "req-20261129180500-f9e8d7c6",
   "station_id": "01302",
   "station_name": "한성대입구역 2번출구",
-  "date": "2026-11-30",
+  "date": "2026-12-08",
   "count": 24,
-  "batch_run_id": "batch-20261129-2300",
+  "forecast_type": "reference_batch",
+  "batch_run_id": "batch-20261207150915-0ed7a7",
+  "inference_source": "sagemaker_endpoint",
+  "weather_source": "kma_vilage_fcst",
+  "weather_summary": {
+    "temp_min": 8.0,
+    "temp_max": 10.0,
+    "rain_max": 0.5,
+    "wind_avg": 2.1,
+    "humidity_avg": 83.5
+  },
   "dataset_version": "v1",
-  "model_version": "bikecast-h{1,2,3}-v1-20261128-1455",
+  "model_version": "bikecast-h1-v1-20261128-1455",
   "items": [
     {
-      "forecast_datetime": "2026-11-30T00:00:00+09:00",
+      "forecast_datetime": "2026-12-08T00:00:00+09:00",
       "predicted_bikes": 5.4,
-      "level": "normal"
+      "level": "normal",
+      "weather": {
+        "temp": 8.0,
+        "rain": 0.0,
+        "wind": 2.0,
+        "humidity": 80.0
+      }
     }
   ],
   "latency_ms": 18,
@@ -194,14 +217,15 @@ EventBridge 스케줄로 사전 생성되어 `bikecast-forecasts` 테이블에 �
 - `status` (`S`): `"OK"` 또는 `"ERROR"`
 - `http_status` (`N`): `200`, `400`, `404`, `503`, `500`
 - `error_type` (`S`, 오류 시): `STATION_NOT_FOUND` 등 오류 코드
-- `parked_now` (`N`, 성공 시), `parked_source` (`S`, 성공 시)
-- `options` (`M`), `predictions` (`M`, 성공 시)
+- `parked_now` (`N`, 성공 시), `parked_source` (`S`, 성공 시), `weather_source` (`S`, 성공 시)
+- `options` (`M`, 실제 적용된 기상 수치), `predictions` (`M`, 성공 시)
 - `dataset_version` (`S`), `model_version` (`S`), `latency_ms` (`N`)
 
-### 5.2 `bikecast-forecasts` 테이블 항목 (배치 예측)
+### 5.2 `bikecast-forecasts` 테이블 항목 (배치 참고 예측)
 - `station_id` (`S`, PK): 5자리 대여소 번호
 - `forecast_datetime` (`S`, SK): 예측 목표 시각 (`YYYY-MM-DDTHH:MM:SS+09:00`)
 - `predicted_bikes` (`N`), `level` (`S`)
+- `weather` (`M`), `weather_source` (`S`), `inference_source` (`S`)
 - `batch_run_id` (`S`), `dataset_version` (`S`), `model_version` (`S`), `created_at` (`S`)
 
 ### 5.3 CloudWatch Logs 구조화 로그 (단일 라인 JSON)
@@ -222,7 +246,9 @@ Lambda는 매 요청 종료 시 아래 형식의 한 줄 JSON을 표준 출력�
 | `ENDPOINT_NAME` | `bikecast-endpoint` | SageMaker 멀티 모델 엔드포인트 이름 |
 | `REQUESTS_TABLE` | `bikecast-requests` | 실시간 요청 기록 DynamoDB 테이블 |
 | `FORECASTS_TABLE` | `bikecast-forecasts` | 배치 예측 조회 DynamoDB 테이블 |
-| `SEOUL_SECRET_ID` | `bikecast/seoul-api-key` | 서울시 실시간 따릉이 API 키 시크릿 이름 |
+| `SEOUL_SECRET_ID` | `bikecast/seoul-api-key` | 서울시 실시간 따릉이 API 키(및 통합 JSON 내 `kma_api_key`) 시크릿 이름 |
+| `KMA_SECRET_ID` | `bikecast/kma-api-key` | 기상청 단기예보 API 인증키 전용 시크릿 이름 (선택) |
+| `KMA_NX`, `KMA_NY` | `61`, `127` | 기상청 단기예보 격자 좌표 (서울특별시 성북구 기준) |
 
 ---
 
