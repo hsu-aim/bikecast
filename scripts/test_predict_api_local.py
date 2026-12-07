@@ -208,6 +208,40 @@ def run_tests() -> int:
     assert r_503["statusCode"] == 503, r_503
     assert json.loads(r_503["body"])["error"]["code"] == "ENDPOINT_UNAVAILABLE"
 
+    # 6) 기상청 단기예보 API 키 인코딩·강수량 파싱·자동 기상 조회 시뮬레이션 검증
+    enc_from_decoded = mod._encode_kma_service_key("abc+def/123=")
+    enc_from_encoded = mod._encode_kma_service_key("abc%2Bdef%2F123%3D")
+    assert enc_from_decoded == enc_from_encoded == "abc%2Bdef%2F123%3D"
+    assert mod.parse_kma_precip("강수없음") == 0.0
+    assert mod.parse_kma_precip("1.0mm 미만") == 0.5
+    assert mod.parse_kma_precip("30.0~50.0mm") == 40.0
+    assert mod.parse_kma_precip("8.5mm") == 8.5
+
+    mod._CLIENTS["sagemaker-runtime"] = FakeSageMakerRuntime()
+    orig_fetch_kma = mod.fetch_kma_weather_for_datetime
+    mod.fetch_kma_weather_for_datetime = lambda req_dt, now_dt=None, nx=None, ny=None: (
+        {"temp": 3.4, "rain": 0.5, "wind": 2.3, "humidity": 61.0},
+        "kma_vilage_fcst",
+    )
+    try:
+        kma_auto_event = {
+            "requestContext": {"http": {"method": "POST"}},
+            "body": json.dumps(
+                {
+                    "station_id": "01302",
+                    "datetime": "2026-12-08T09:00:00+09:00",
+                    "options": {"temp": None, "rain": None, "wind": None, "humidity": None},
+                }
+            ),
+        }
+        r_kma = mod.lambda_handler(kma_auto_event, None)
+        assert r_kma["statusCode"] == 200, r_kma
+        body_kma = json.loads(r_kma["body"])
+        assert body_kma["weather_source"] == "kma_vilage_fcst"
+        assert body_kma["weather"] == {"temp": 3.4, "rain": 0.5, "wind": 2.3, "humidity": 61.0}
+    finally:
+        mod.fetch_kma_weather_for_datetime = orig_fetch_kma
+
     print("\n=== 로컬 검증 통과 요약 ===")
     print("1) OPTIONS CORS 응답:", r_opt["statusCode"])
     print("2) 200 정상 응답 샘플:", json.dumps(body_ok, ensure_ascii=False, indent=2))

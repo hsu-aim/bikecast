@@ -46,9 +46,15 @@
     curRequestTime: document.getElementById("curRequestTime"),
     curParkedNow: document.getElementById("curParkedNow"),
     curParkedSource: document.getElementById("curParkedSource"),
+    curWeatherSummary: document.getElementById("curWeatherSummary"),
+    curWeatherSource: document.getElementById("curWeatherSource"),
     horizonGrid: document.getElementById("horizonGrid"),
     forecastSummaryText: document.getElementById("forecastSummaryText"),
     metaBatchRunId: document.getElementById("metaBatchRunId"),
+    batchContextStrip: document.getElementById("batchContextStrip"),
+    batchInferenceSource: document.getElementById("batchInferenceSource"),
+    batchWeatherSource: document.getElementById("batchWeatherSource"),
+    batchWeatherSummary: document.getElementById("batchWeatherSummary"),
     forecastEmpty: document.getElementById("forecastEmpty"),
     forecastBarChart: document.getElementById("forecastBarChart"),
     forecastTableDetails: document.getElementById("forecastTableDetails"),
@@ -110,9 +116,48 @@
       seoul_realtime_api: "서울시 실시간 API",
       user_override: "사용자 직접 입력",
       station_profile_fallback: "대여소 시간대 기준값",
+      sagemaker_endpoint: "SageMaker 엔드포인트",
       demo_simulation: "데모 시뮬레이션",
     };
     return map[src] || src || "-";
+  }
+
+  function weatherSourceLabel(src) {
+    const map = {
+      kma_ultra_srt_ncst: "기상청 초단기실황 API",
+      kma_vilage_fcst: "기상청 단기예보 API",
+      "kma_ultra_srt_ncst+user_override": "기상청 실황 + 사용자 보정",
+      "kma_vilage_fcst+user_override": "기상청 예보 + 사용자 보정",
+      user_override: "사용자 시나리오 입력",
+      event_override: "배치 지정 기상값",
+      default_fallback: "기본 기상 조건 (폴백)",
+      demo_simulation: "데모 기상 시뮬레이션",
+    };
+    return map[src] || src || "-";
+  }
+
+  function isKmaSource(src) {
+    return typeof src === "string" && src.startsWith("kma_");
+  }
+
+  function formatWeatherLine(w) {
+    if (!w || typeof w !== "object") return "-";
+    const t = w.temp !== undefined ? `${Number(w.temp).toFixed(1)}°C` : "-";
+    const r = w.rain !== undefined ? `강수 ${Number(w.rain).toFixed(1)}mm` : "-";
+    const wd = w.wind !== undefined ? `풍속 ${Number(w.wind).toFixed(1)}m/s` : "-";
+    const h = w.humidity !== undefined ? `습도 ${Number(w.humidity).toFixed(0)}%` : "-";
+    return `${t} · ${r} · ${wd} · ${h}`;
+  }
+
+  function formatBatchWeatherSummary(ws) {
+    if (!ws || typeof ws !== "object" || ws.temp_min === undefined) {
+      return "사전 배치 기본 기상 조건 적용 (기온 8.0°C · 강수 0.0mm 기준)";
+    }
+    const tRange =
+      ws.temp_min === ws.temp_max
+        ? `${Number(ws.temp_min).toFixed(1)}°C`
+        : `${Number(ws.temp_min).toFixed(1)}~${Number(ws.temp_max).toFixed(1)}°C`;
+    return `기온 ${tRange} · 최대 강수 ${Number(ws.rain_max ?? 0).toFixed(1)}mm · 평균 풍속 ${Number(ws.wind_avg ?? 0).toFixed(1)}m/s · 습도 ${Number(ws.humidity_avg ?? 0).toFixed(0)}%`;
   }
 
   let stationMode = "list"; // "list" | "manual"
@@ -237,6 +282,9 @@
     el.curRequestTime.textContent = formatShortTime(data.request_datetime);
     el.curParkedNow.textContent = `${Number(data.parked_now).toFixed(1)} 대`;
     el.curParkedSource.textContent = sourceLabel(data.parked_source);
+    el.curWeatherSummary.textContent = formatWeatherLine(data.weather);
+    el.curWeatherSource.textContent = weatherSourceLabel(data.weather_source);
+    el.curWeatherSource.classList.toggle("source-kma", isKmaSource(data.weather_source));
     el.predictSummaryText.textContent = `[${data.station_id}] ${stName || "대여소"} 기준 1~3시간 뒤 예상 잔여 주차 대수입니다.`;
 
     el.horizonGrid.innerHTML = "";
@@ -268,15 +316,22 @@
     const stName = resolveStationName(data.station_id, data.station_name);
     const titleLabel = stName ? `[${data.station_id}] ${stName}` : `대여소 ${data.station_id}`;
     el.metaBatchRunId.textContent = data.batch_run_id || "(적재 이력 없음)";
-    el.forecastSummaryText.textContent = `${titleLabel} | 조회일 ${data.date} | 반환 건수 ${items.length}건`;
+    el.forecastSummaryText.textContent = `${titleLabel} | 조회일 ${data.date} | 사전 배치 참고 예측 ${items.length}건 (실시간 재고 미반영 · 추이 참고용)`;
 
     if (items.length === 0) {
+      el.batchContextStrip.classList.add("hidden");
       el.forecastEmpty.textContent = `${data.date} 날짜에 적재된 배치 예측 데이터가 없습니다. bikecast-batch-forecast 실행 후 다시 조회해 주세요.`;
       el.forecastEmpty.classList.remove("hidden");
       el.forecastBarChart.classList.add("hidden");
       el.forecastTableDetails.classList.add("hidden");
       return;
     }
+
+    el.batchContextStrip.classList.remove("hidden");
+    el.batchInferenceSource.textContent = sourceLabel(data.inference_source);
+    el.batchWeatherSource.textContent = weatherSourceLabel(data.weather_source);
+    el.batchWeatherSource.classList.toggle("source-kma", isKmaSource(data.weather_source));
+    el.batchWeatherSummary.textContent = formatBatchWeatherSummary(data.weather_summary);
 
     el.forecastEmpty.classList.add("hidden");
     el.forecastBarChart.classList.remove("hidden");
@@ -292,9 +347,14 @@
       const pct = Math.max(4, Math.round((val / maxBikes) * 125));
       const hourStr = (it.forecast_datetime || "").slice(11, 13) || "--";
 
+      const hrWeatherTxt =
+        it.weather && it.weather.temp !== undefined
+          ? `${Number(it.weather.temp).toFixed(1)}°C / ${Number(it.weather.rain || 0).toFixed(1)}mm`
+          : "기본 기상값";
+
       const col = document.createElement("div");
       col.className = "bar-col";
-      col.title = `${formatShortTime(it.forecast_datetime)}: ${val.toFixed(1)}대 (${lv.label})`;
+      col.title = `${formatShortTime(it.forecast_datetime)}: ${val.toFixed(1)}대 (${lv.label}) | 기상: ${hrWeatherTxt}`;
       col.innerHTML = `
         <span class="bar-val">${val.toFixed(0)}</span>
         <div class="bar-fill ${lv.barCls}" style="height: ${pct}px;"></div>
@@ -307,6 +367,7 @@
         <td><code>${formatShortTime(it.forecast_datetime)}</code></td>
         <td><strong>${val.toFixed(1)} 대</strong></td>
         <td><span class="level-tag ${lv.cls}">${lv.label}</span></td>
+        <td>${hrWeatherTxt}</td>
         <td>${lv.guide}</td>
       `;
       el.forecastTableBody.appendChild(tr);
@@ -359,8 +420,19 @@
     const parkedNow = hasOverride ? Number(opts.parked_now) : st.hourly[baseHour];
     const parkedSource = hasOverride ? "user_override" : "demo_simulation";
 
-    const rainPenalty = Number(opts.rain || 0) > 0 ? 0.35 : 1.0;
-    const tempAdj = Number(opts.temp ?? 10) < 0 ? 0.6 : 1.0;
+    const hasUserWeather = [opts.temp, opts.rain, opts.wind, opts.humidity].every(
+      (v) => v !== null && v !== undefined && v !== ""
+    );
+    const resolvedWeather = {
+      temp: opts.temp !== null && opts.temp !== undefined && opts.temp !== "" ? Number(opts.temp) : 5.2,
+      rain: opts.rain !== null && opts.rain !== undefined && opts.rain !== "" ? Number(opts.rain) : 0.0,
+      wind: opts.wind !== null && opts.wind !== undefined && opts.wind !== "" ? Number(opts.wind) : 1.9,
+      humidity: opts.humidity !== null && opts.humidity !== undefined && opts.humidity !== "" ? Number(opts.humidity) : 48,
+    };
+    const weatherSource = hasUserWeather ? "user_override" : "demo_simulation";
+
+    const rainPenalty = Number(resolvedWeather.rain || 0) > 0 ? 0.35 : 1.0;
+    const tempAdj = Number(resolvedWeather.temp ?? 10) < 0 ? 0.6 : 1.0;
 
     const predictions = {};
     for (const k of [1, 2, 3]) {
@@ -390,6 +462,8 @@
         request_datetime: baseIso,
         parked_now: Math.round(parkedNow * 10) / 10,
         parked_source: parkedSource,
+        weather: resolvedWeather,
+        weather_source: weatherSource,
         predictions,
         dataset_version: DATA.dataset_version,
         model_version: modelVer,
@@ -419,11 +493,15 @@
       };
     }
 
-    const items = st.hourly.map((val, hr) => ({
-      forecast_datetime: `${dateStr}T${pad2(hr)}:00:00+09:00`,
-      predicted_bikes: val,
-      level: classifyLevel(val),
-    }));
+    const items = st.hourly.map((val, hr) => {
+      const hrTemp = Math.round((1.5 + Math.sin(((hr - 5) / 24) * Math.PI * 2) * 4.0) * 10) / 10;
+      return {
+        forecast_datetime: `${dateStr}T${pad2(hr)}:00:00+09:00`,
+        predicted_bikes: val,
+        level: classifyLevel(val),
+        weather: { temp: hrTemp, rain: 0.0, wind: 2.0, humidity: 52 },
+      };
+    });
 
     return {
       status: 200,
@@ -433,8 +511,11 @@
         station_name: st.name || "",
         date: dateStr,
         count: 24,
+        forecast_type: "reference_batch",
         batch_run_id: `batch-demo-${dateStr.replace(/-/g, "")}`,
         inference_source: "demo_simulation",
+        weather_source: "demo_simulation",
+        weather_summary: { temp_min: -2.5, temp_max: 5.5, rain_max: 0.0, wind_avg: 2.0, humidity_avg: 52.0 },
         dataset_version: DATA.dataset_version,
         model_version: modelVer,
         items,
@@ -448,21 +529,25 @@
     return String(el.apiBaseUrl.value || "").trim().replace(/\/+$/, "");
   }
 
+  function parseOptionalInput(inputEl) {
+    const raw = String(inputEl.value || "").trim();
+    return raw === "" ? null : Number(raw);
+  }
+
   async function runPredict() {
     clearError();
     const dtVal = el.predictDatetime.value;
     const isoDt = dtVal ? `${dtVal}:00+09:00` : undefined;
-    const rawParked = el.optParkedNow.value.trim();
 
     const payload = {
       station_id: el.stationIdInput.value.trim(),
       datetime: isoDt,
       options: {
-        temp: Number(el.optTemp.value),
-        rain: Number(el.optRain.value),
-        wind: Number(el.optWind.value),
-        humidity: Number(el.optHumidity.value),
-        parked_now: rawParked === "" ? null : Number(rawParked),
+        temp: parseOptionalInput(el.optTemp),
+        rain: parseOptionalInput(el.optRain),
+        wind: parseOptionalInput(el.optWind),
+        humidity: parseOptionalInput(el.optHumidity),
+        parked_now: parseOptionalInput(el.optParkedNow),
       },
     };
 
@@ -620,10 +705,21 @@
       }
     });
 
-    document.querySelectorAll(".chip-btn").forEach((btn) => {
+    const presetBtns = Array.from(document.querySelectorAll(".chip-btn"));
+    function setActivePreset(presetName) {
+      presetBtns.forEach((b) => b.classList.toggle("active", b.dataset.preset === presetName));
+    }
+
+    presetBtns.forEach((btn) => {
       btn.addEventListener("click", () => {
         const p = btn.dataset.preset;
-        if (p === "mild") {
+        setActivePreset(p);
+        if (p === "kma") {
+          el.optTemp.value = "";
+          el.optRain.value = "";
+          el.optWind.value = "";
+          el.optHumidity.value = "";
+        } else if (p === "mild") {
           el.optTemp.value = "14.0";
           el.optRain.value = "0.0";
           el.optWind.value = "1.8";
@@ -639,6 +735,15 @@
           el.optWind.value = "3.5";
           el.optHumidity.value = "88";
         }
+      });
+    });
+
+    [el.optTemp, el.optRain, el.optWind, el.optHumidity].forEach((inp) => {
+      inp.addEventListener("input", () => {
+        const allEmpty = [el.optTemp, el.optRain, el.optWind, el.optHumidity].every(
+          (elItem) => String(elItem.value || "").trim() === ""
+        );
+        setActivePreset(allEmpty ? "kma" : "");
       });
     });
 

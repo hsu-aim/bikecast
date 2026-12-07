@@ -15,7 +15,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -31,7 +35,13 @@ DATASET_VERSION = os.environ.get("DATASET_VERSION", "v1")
 MODEL_STAMP = os.environ.get("MODEL_STAMP", "v1-20261128-1455")
 ENDPOINT_NAME = os.environ.get("ENDPOINT_NAME", "bikecast-endpoint")
 FORECASTS_TABLE = os.environ.get("FORECASTS_TABLE", "bikecast-forecasts")
+SEOUL_SECRET_ID = os.environ.get("SEOUL_SECRET_ID", "bikecast/seoul-api-key")
+KMA_SECRET_ID = os.environ.get("KMA_SECRET_ID", "bikecast/kma-api-key")
+KMA_NX = int(os.environ.get("KMA_NX", "61"))
+KMA_NY = int(os.environ.get("KMA_NY", "127"))
 LOCAL_PROFILES_PATH = os.environ.get("LOCAL_PROFILES_PATH", "")
+
+DEFAULT_BATCH_WEATHER = {"temp": 8.0, "rain": 0.0, "wind": 2.0, "humidity": 55.0}
 
 KST = timezone(timedelta(hours=9))
 
@@ -54,6 +64,8 @@ _BOTO_CFG = Config(
 
 _CLIENTS: dict = {}
 _PROFILES_CACHE: dict | None = None
+_KMA_KEY_CACHE: dict = {"key": None, "loaded_at": 0.0}
+SECRET_CACHE_TTL_SEC = 300.0
 
 
 class BatchError(Exception):
@@ -82,6 +94,240 @@ def _get_forecasts_table():
         ddb = boto3.resource("dynamodb", region_name=REGION, config=_BOTO_CFG)
         _CLIENTS["forecasts_table"] = ddb.Table(FORECASTS_TABLE)
     return _CLIENTS["forecasts_table"]
+
+
+def _get_secrets():
+    if "secretsmanager" not in _CLIENTS:
+        _CLIENTS["secretsmanager"] = boto3.client(
+            "secretsmanager", region_name=REGION, config=_BOTO_CFG
+        )
+    return _CLIENTS["secretsmanager"]
+
+
+def _encode_kma_service_key(raw_key: str) -> str:
+    k = raw_key.strip()
+    if "%" in k:
+        k = urllib.parse.unquote(k)
+    return urllib.parse.quote(k, safe="")
+
+
+def _extract_kma_key_from_dict(parsed: dict) -> str:
+    for field in ("kma_api_key", "kma-api-key", "KMA_API_KEY", "kma_key", "kmaKey", "serviceKey"):
+        val = parsed.get(field)
+        if val and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def _get_kma_api_key() -> tuple[str | None, str]:
+    env_key = (os.environ.get("KMA_API_KEY") or "").strip()
+    if env_key:
+        return env_key, "env:KMA_API_KEY"
+
+    now = time.time()
+    if _KMA_KEY_CACHE["key"] and (now - _KMA_KEY_CACHE["loaded_at"]) < SECRET_CACHE_TTL_SEC:
+        return _KMA_KEY_CACHE["key"], "cache"
+
+    sm = _get_secrets()
+    if sm is None:
+        return None, "no_secrets_client"
+
+    kma_secret_id = os.environ.get("KMA_SECRET_ID", KMA_SECRET_ID)
+    seoul_secret_id = os.environ.get("SEOUL_SECRET_ID", SEOUL_SECRET_ID)
+    notes: list[str] = []
+
+    if kma_secret_id:
+        try:
+            resp = sm.get_secret_value(SecretId=kma_secret_id)
+            raw = (resp.get("SecretString") or "").strip()
+            if raw:
+                key = raw
+                if raw.startswith("{"):
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        key = (
+                            _extract_kma_key_from_dict(parsed)
+                            or parsed.get("api_key")
+                            or parsed.get("key")
+                            or (next(iter(parsed.values())) if len(parsed) == 1 else "")
+                        )
+                key = str(key).strip()
+                if key:
+                    _KMA_KEY_CACHE["key"] = key
+                    _KMA_KEY_CACHE["loaded_at"] = now
+                    return key, f"secret:{kma_secret_id}"
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code", "ClientError")
+            notes.append(f"{kma_secret_id}:{code}")
+        except Exception as exc:
+            notes.append(f"{kma_secret_id}:{type(exc).__name__}")
+
+    if seoul_secret_id:
+        try:
+            resp = sm.get_secret_value(SecretId=seoul_secret_id)
+            raw = (resp.get("SecretString") or "").strip()
+            if raw.startswith("{"):
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    key = _extract_kma_key_from_dict(parsed)
+                    if key:
+                        _KMA_KEY_CACHE["key"] = key
+                        _KMA_KEY_CACHE["loaded_at"] = now
+                        return key, f"secret:{seoul_secret_id}#json"
+                    notes.append(f"{seoul_secret_id}:json_missing_kma_api_key_field")
+            elif raw:
+                notes.append(f"{seoul_secret_id}:plain_string_without_kma_json")
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code", "ClientError")
+            notes.append(f"{seoul_secret_id}:{code}")
+        except Exception as exc:
+            notes.append(f"{seoul_secret_id}:{type(exc).__name__}")
+
+    return None, "; ".join(notes) or "kma_key_not_configured"
+
+
+def parse_kma_precip(raw_val) -> float:
+    if raw_val is None:
+        return 0.0
+    s = str(raw_val).strip()
+    if not s or s in ("강수없음", "없음", "0", "0.0", "-"):
+        return 0.0
+    if "미만" in s:
+        return 0.5
+    if "~" in s:
+        nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", s)]
+        if len(nums) >= 2:
+            return round(max(0.0, (nums[0] + nums[1]) / 2.0), 2)
+    nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", s)]
+    if not nums:
+        return 0.0
+    val = nums[0]
+    if val <= -900 or val >= 900:
+        return 0.0
+    return round(max(0.0, val), 2)
+
+
+def _kma_vilage_fcst_base(now_dt: datetime) -> tuple[str, str]:
+    ref = now_dt.astimezone(KST) - timedelta(minutes=15)
+    for hr in (23, 20, 17, 14, 11, 8, 5, 2):
+        if ref.hour >= hr:
+            return ref.strftime("%Y%m%d"), f"{hr:02d}00"
+    prev_day = ref - timedelta(days=1)
+    return prev_day.strftime("%Y%m%d"), "2300"
+
+
+def _extract_xml_err(raw_text: str) -> str:
+    m_msg = re.search(r"<returnAuthMsg>([^<]+)</returnAuthMsg>", raw_text)
+    m_code = re.search(r"<returnReasonCode>([^<]+)</returnReasonCode>", raw_text)
+    if m_msg or m_code:
+        return f"xml_error({(m_code.group(1) if m_code else '?')}:{(m_msg.group(1) if m_msg else '?')})"
+    return "non_json_response"
+
+
+def fetch_kma_hourly_map_with_note(
+    target_date: date, now_dt: datetime
+) -> tuple[dict[tuple[str, str], dict[str, float]], str]:
+    """목표 날짜가 단기예보 제공 범위(-1일 ~ +4일) 내이면 시간대별 기상청 단기예보 맵과 상태 메모를 반환한다."""
+    day_diff = (target_date - now_dt.astimezone(KST).date()).days
+    if day_diff < -1 or day_diff > 4:
+        return {}, f"date_out_of_kma_range(day_diff={day_diff})"
+
+    api_key, key_note = _get_kma_api_key()
+    if not api_key:
+        return {}, f"kma_key_missing({key_note})"
+
+    b_date, b_time = _kma_vilage_fcst_base(now_dt)
+    nx = int(os.environ.get("KMA_NX", str(KMA_NX)))
+    ny = int(os.environ.get("KMA_NY", str(KMA_NY)))
+    enc_key = _encode_kma_service_key(api_key)
+    qs = (
+        f"serviceKey={enc_key}&pageNo=1&numOfRows=1000&dataType=JSON"
+        f"&base_date={b_date}&base_time={b_time}&nx={nx}&ny={ny}"
+    )
+
+    payload = None
+    last_err = ""
+    for scheme in ("http", "https"):
+        url = f"{scheme}://apis.data.go.kr/1360000/VilageFcstInfoService_2.0/getVilageFcst?{qs}"
+        try:
+            req = urllib.request.Request(url, method="GET", headers={"User-Agent": "BikeCast/1.0"})
+            with urllib.request.urlopen(req, timeout=4.5) as resp:
+                raw_text = resp.read().decode("utf-8", errors="replace")
+            if raw_text.lstrip().startswith("<"):
+                return {}, f"kma_gateway_{_extract_xml_err(raw_text)}"
+            payload = json.loads(raw_text)
+            break
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+            last_err = f"{scheme}:{type(exc).__name__}"
+            continue
+
+    if not isinstance(payload, dict):
+        return {}, f"kma_request_failed({last_err})"
+
+    header = payload.get("response", {}).get("header", {})
+    res_code = str(header.get("resultCode") or "")
+    if res_code != "00":
+        res_msg = str(header.get("resultMsg") or "")
+        return {}, f"kma_result_error({res_code}:{res_msg})"
+
+    raw_items = payload.get("response", {}).get("body", {}).get("items", {})
+    items = raw_items.get("item") if isinstance(raw_items, dict) else []
+    if isinstance(items, dict):
+        items = [items]
+    if not isinstance(items, list):
+        return {}, "kma_empty_items"
+
+    by_slot: dict[tuple[str, str], dict[str, float]] = {}
+    for it in items:
+        f_date = str(it.get("fcstDate") or "")
+        f_time = str(it.get("fcstTime") or "")
+        cat = str(it.get("category") or "")
+        raw_v = it.get("fcstValue")
+        if not f_date or not f_time:
+            continue
+        slot = by_slot.setdefault((f_date, f_time), {})
+        try:
+            if cat == "PCP":
+                slot["rain"] = parse_kma_precip(raw_v)
+            elif cat in ("TMP", "WSD", "REH"):
+                fv = float(raw_v)
+                if -90.0 < fv < 900.0:
+                    if cat == "TMP":
+                        slot["temp"] = round(fv, 1)
+                    elif cat == "WSD":
+                        slot["wind"] = round(max(0.0, fv), 1)
+                    elif cat == "REH":
+                        slot["humidity"] = round(min(100.0, max(0.0, fv)), 1)
+        except (TypeError, ValueError):
+            continue
+
+    valid = {
+        k: v
+        for k, v in by_slot.items()
+        if all(field in v for field in ("temp", "rain", "wind", "humidity"))
+    }
+    return valid, f"kma_ok(base={b_date}_{b_time},slots={len(valid)})"
+
+
+def fetch_kma_hourly_map(target_date: date, now_dt: datetime) -> dict[tuple[str, str], dict[str, float]]:
+    slots, _ = fetch_kma_hourly_map_with_note(target_date, now_dt)
+    return slots
+
+
+_DEFAULT_FETCH_KMA_HOURLY_MAP = fetch_kma_hourly_map
+
+
+def _summarize_hourly_weather(hourly_weather: dict[int, dict[str, float]]) -> dict[str, float]:
+    rows = list(hourly_weather.values())
+    if not rows:
+        return dict(DEFAULT_BATCH_WEATHER)
+    return {
+        "temp_min": round(min(r["temp"] for r in rows), 1),
+        "temp_max": round(max(r["temp"] for r in rows), 1),
+        "rain_max": round(max(r["rain"] for r in rows), 2),
+        "wind_avg": round(sum(r["wind"] for r in rows) / len(rows), 1),
+        "humidity_avg": round(sum(r["humidity"] for r in rows) / len(rows), 1),
+    }
 
 
 def load_station_profiles() -> dict:
@@ -213,7 +459,8 @@ def _invoke_batch_h1(csv_lines: list[str], stamp: str, endpoint_name: str) -> li
             ) from exc
         raise BatchError("INFERENCE_ERROR", f"배치 추론 호출 실패: {err_code}") from exc
 
-    tokens = [tok.strip() for tok in text.replace("\n", ",").split(",") if tok.strip()]
+    cleaned = text.replace("[", "").replace("]", "")
+    tokens = [tok.strip() for tok in cleaned.replace("\n", ",").split(",") if tok.strip()]
     if len(tokens) != len(csv_lines):
         raise BatchError(
             "INFERENCE_COUNT_MISMATCH",
@@ -250,13 +497,55 @@ def lambda_handler(event, context):
         target_date = _parse_target_date(ev.get("date"), now_dt)
         target_date_str = target_date.strftime("%Y-%m-%d")
 
-        raw_weather = ev.get("weather") or {}
-        weather = {
-            "temp": float(raw_weather.get("temp", 8.0)),
-            "rain": float(raw_weather.get("rain", 0.0)),
-            "wind": float(raw_weather.get("wind", 2.0)),
-            "humidity": float(raw_weather.get("humidity", 55.0)),
-        }
+        raw_weather = ev.get("weather")
+        force_kma = bool(ev.get("use_kma", False))
+        hourly_weather: dict[int, dict[str, float]] = {}
+
+        if isinstance(raw_weather, dict) and len(raw_weather) > 0 and not force_kma:
+            fixed_w = {
+                "temp": float(raw_weather.get("temp", DEFAULT_BATCH_WEATHER["temp"])),
+                "rain": float(raw_weather.get("rain", DEFAULT_BATCH_WEATHER["rain"])),
+                "wind": float(raw_weather.get("wind", DEFAULT_BATCH_WEATHER["wind"])),
+                "humidity": float(raw_weather.get("humidity", DEFAULT_BATCH_WEATHER["humidity"])),
+            }
+            hourly_weather = {hr: dict(fixed_w) for hr in range(24)}
+            weather_source = "event_override"
+            weather_note = "manual_event_weather"
+        else:
+            if fetch_kma_hourly_map is not _DEFAULT_FETCH_KMA_HOURLY_MAP:
+                by_slot = fetch_kma_hourly_map(target_date, now_dt)
+                weather_note = "custom_fetch_hook"
+            else:
+                by_slot, weather_note = fetch_kma_hourly_map_with_note(target_date, now_dt)
+            fallback_w = dict(DEFAULT_BATCH_WEATHER)
+            if isinstance(raw_weather, dict):
+                for k in ("temp", "rain", "wind", "humidity"):
+                    if raw_weather.get(k) is not None:
+                        fallback_w[k] = float(raw_weather[k])
+
+            # 목표 날짜 내 조회된 첫 슬롯을 누락 시간대(예: 당일 오전 경과 시간) 보조값으로 활용
+            tgt_ymd = target_date.strftime("%Y%m%d")
+            same_day_slots = [v for (d_str, _), v in sorted(by_slot.items()) if d_str == tgt_ymd]
+            nearest_day_fallback = same_day_slots[0] if same_day_slots else fallback_w
+
+            matched_kma_hours = 0
+            for hr in range(24):
+                tgt_dt = datetime(
+                    target_date.year, target_date.month, target_date.day, hr, 0, 0, tzinfo=KST
+                )
+                req_dt = tgt_dt - timedelta(hours=1)
+                slot = by_slot.get((tgt_dt.strftime("%Y%m%d"), f"{tgt_dt.hour:02d}00")) or by_slot.get(
+                    (req_dt.strftime("%Y%m%d"), f"{req_dt.hour:02d}00")
+                )
+                if slot:
+                    hourly_weather[hr] = dict(slot)
+                    matched_kma_hours += 1
+                else:
+                    hourly_weather[hr] = dict(nearest_day_fallback)
+
+            weather_source = "kma_vilage_fcst" if matched_kma_hours > 0 else "default_fallback"
+
+        weather_summary = _summarize_hourly_weather(hourly_weather)
 
         profiles = load_station_profiles()
         stations_map = profiles.get("stations", {})
@@ -275,7 +564,7 @@ def lambda_handler(event, context):
         else:
             selected_sids = sorted(stations_map.keys())
 
-        meta_rows: list[tuple[str, str, float, float]] = []
+        meta_rows: list[tuple[str, str, float, float, dict[str, float]]] = []
         csv_lines: list[str] = []
         for sid in selected_sids:
             st_prof = stations_map[sid]
@@ -285,37 +574,40 @@ def lambda_handler(event, context):
                     target_date.year, target_date.month, target_date.day, hr, 0, 0, tzinfo=KST
                 )
                 req_dt = tgt_dt - timedelta(hours=1)
+                hr_weather = hourly_weather[hr]
                 csv_line, base_parked = _build_h1_feature_row(
                     feature_names=h1_features,
                     station_profile=st_prof,
                     req_dt=req_dt,
                     tgt_dt=tgt_dt,
-                    weather=weather,
+                    weather=hr_weather,
                 )
                 prof_tgt = float(p_grid[tgt_dt.weekday()][tgt_dt.hour])
                 csv_lines.append(csv_line)
-                meta_rows.append((sid, tgt_dt.isoformat(), base_parked, prof_tgt))
+                meta_rows.append((sid, tgt_dt.isoformat(), base_parked, prof_tgt, hr_weather))
 
         inference_source = "sagemaker_endpoint"
         preds: list[float] = []
         try:
             deltas = _invoke_batch_h1(csv_lines, stamp=stamp, endpoint_name=endpoint_name)
-            preds = [round(max(0.0, base + d), 1) for (_, _, base, _), d in zip(meta_rows, deltas)]
+            preds = [round(max(0.0, base + d), 1) for (_, _, base, _, _), d in zip(meta_rows, deltas)]
         except BatchError as b_err:
             if b_err.code == "ENDPOINT_UNAVAILABLE" and allow_fallback:
                 inference_source = "station_profile_fallback"
-                preds = [round(max(0.0, prof_tgt), 1) for (_, _, _, prof_tgt) in meta_rows]
+                preds = [round(max(0.0, prof_tgt), 1) for (_, _, _, prof_tgt, _) in meta_rows]
             else:
                 raise
 
         table = _get_forecasts_table()
         with table.batch_writer() as batch:
-            for (sid, fc_iso, _, _), pred_bikes in zip(meta_rows, preds):
+            for (sid, fc_iso, _, _, hr_weather), pred_bikes in zip(meta_rows, preds):
                 item = {
                     "station_id": sid,
                     "forecast_datetime": fc_iso,
                     "predicted_bikes": pred_bikes,
                     "level": classify_level(pred_bikes, thresholds),
+                    "weather": hr_weather,
+                    "weather_source": weather_source,
                     "batch_run_id": batch_run_id,
                     "inference_source": inference_source,
                     "dataset_version": dataset_ver,
@@ -332,6 +624,9 @@ def lambda_handler(event, context):
             "station_count": len(selected_sids),
             "item_count": len(meta_rows),
             "inference_source": inference_source,
+            "weather_source": weather_source,
+            "weather_note": weather_note,
+            "weather_summary": weather_summary,
             "dataset_version": dataset_ver,
             "model_version": model_version,
             "latency_ms": latency_ms,

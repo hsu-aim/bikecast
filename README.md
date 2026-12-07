@@ -2,7 +2,7 @@
 
 > 클라우드컴퓨팅 학기 프로젝트 (팀 **따르릉**: 이승우 · 정한솔)
 
-**BikeCast**는 서울시 성북구 81개 공공자전거 대여소를 대상으로 시간대·요일·기상 조건과 이용 이력을 결합하여 **1~3시간 뒤 실시간 예상 잔여 주차 대수**와 **다음 날 24시간 시간대별 배치 예측**을 제공하는 AWS 기반 서버리스 AI 예측 서비스입니다.
+**BikeCast**는 서울시 성북구 81개 공공자전거 대여소를 대상으로 시간대·요일·기상 조건과 이용 이력을 결합하여 **1~3시간 뒤 실시간 예상 잔여 주차 대수**와 **다음 날 24시간 시간대별 사전 배치 참고 예측**을 제공하는 AWS 기반 서버리스 AI 예측 서비스입니다.
 
 - **운영자(재배치 담당)**: 고갈 위험(`low < 4대`) 대여소를 사전에 파악하여 보충 우선순위 판단에 활용합니다.
 - **일반 이용자**: 목표 시각의 대여소별 예상 잔여 자전거 수준(`low` / `normal` / `high`)을 사전에 조회합니다.
@@ -27,7 +27,10 @@ flowchart LR
     BatchFn -->|"Batch CSV (h1)"| MME
 
     PredictFn -->|"실시간 거치 대수"| SeoulAPI["서울 열린데이터광장 API"]
+    PredictFn -->|"초단기실황·단기예보"| KmaAPI["기상청 단기예보 API (성북구 61,127)"]
+    BatchFn -->|"시간대별 단기예보"| KmaAPI
     PredictFn -->|"API Key 조회"| SM["Secrets Manager"]
+    BatchFn -->|"API Key 조회"| SM
     PredictFn -->|"프로파일 캐시"| S3["Amazon S3 (raw / processed / models)"]
     BatchFn --> S3
     GetFn --> S3
@@ -60,7 +63,7 @@ flowchart LR
   - 현재 및 과거 주차 대수(`parked_now`, `parked_lag1~3`, `parked_chg_1h`, `parked_chg_3h`, `parked_mean_24h`)
   - 완료된 과거 구간 대여량(`rentals_lag1`, `rentals_last3h`, `rentals_24h`, `abs_chg_7d`) — 요청 시각 `t`의 미완료 구간 대여량은 제외
   - 달력·공휴일 피처(`hour`, `dow`, `is_weekend`, `is_holiday`, `target_hour_hk`, `target_holiday_hk`)
-  - 요청 시점 기상 관측·시나리오(`temp`, `rain`, `wind`, `humidity`)
+  - 요청 시점 기상 관측·예보·시나리오(`temp`, `rain`, `wind`, `humidity` — 미지정 시 기상청 초단기실황·단기예보 API 자동 조회)
   - 대여소 고유 특성(`station_code`, `Train` 구간에서만 산출한 `station_mean_parked`, 목표 시각 168시간 전 `parked_lastweek_hk`)
 - **잔여 수준(`level`) 구간 정의**: `Train` 데이터 분포 분위수(`q33 = 4.0`, 중앙값 `9.0`, `q67 = 15.0`) 기준
   - `low` (`< 4.0`대): 부족 (재배치 보충 필요)
@@ -84,8 +87,8 @@ SageMaker 내장 XGBoost(`1.7-1`, `reg:absoluteerror`)로 학습한 `bikecast-h{
 
 - **최소 권한 IAM 분리 (`infra/team-setup.yaml`)**:
   - `bikecast-sagemaker-exec-role`: 프로젝트 전용 S3 버킷과 SageMaker 로그/ECR 이미지만 접근 허용
-  - `bikecast-lambda-exec-role`: `bikecast-endpoint` 추론 호출, 지정된 DynamoDB 2개 테이블(`bikecast-requests`, `bikecast-forecasts`), S3 `processed/*` 읽기, `bikecast/seoul-api-key` 비밀값 조회만 허용
-- **비밀정보 보호**: AWS 자격 증명과 서울시 Open API 인증키는 저장소에 포함하지 않으며, 런타임에 AWS Secrets Manager에서 로드합니다.
+  - `bikecast-lambda-exec-role`: `bikecast-endpoint` 추론 호출, 지정된 DynamoDB 2개 테이블(`bikecast-requests`, `bikecast-forecasts`), S3 `processed/*` 읽기, `bikecast/*` 비밀값(서울시·기상청 API 키) 조회만 허용
+- **비밀정보 보호**: AWS 자격 증명과 서울시 Open API·기상청 단기예보 API 인증키는 저장소에 포함하지 않으며, 런타임에 AWS Secrets Manager에서 로드합니다.
 - **멀티 모델 엔드포인트(MME) 기반 비용 절감**: `h1`, `h2`, `h3` 세 모델을 엔드포인트 3개로 띄우는 대신 `bikecast-endpoint` 단일 인스턴스에 통합 배포하여 시간당 서빙 비용을 **1/3로 절감**하고, 시연·시험 종료 직후 `scripts/delete_endpoint.py`로 즉시 삭제합니다. AWS Budgets 월 예산 임계치 알림(50%, 100%)을 함께 적용합니다.
 - **버전 추적 및 관측성**: 모든 API 요청과 오류(`404 STATION_NOT_FOUND` 포함)에 서버 생성 `request_id`, `dataset_version`, `model_version`, `latency_ms`를 부여해 DynamoDB와 CloudWatch 단일 라인 JSON 로그에 동일하게 남깁니다.
 
@@ -185,5 +188,5 @@ python3 -m http.server 8000 -d web
 
 | 이름 | 담당 영역 | 주요 수행 내용 |
 |---|---|---|
-| **정한솔** | AI · API · Web UI | XGBoost `h1~h3` 모델 학습·평가(`MAE`/`RMSE`), API 계약 정의, 실시간·배치 Lambda 구현, Web UI 대시보드, 정상·오류(`404`) 시연 검증 |
+| **정한솔** | AI · API · Web UI | XGBoost `h1~h3` 모델 학습·평가(`MAE`/`RMSE`), API 계약 정의, 실시간·배치 Lambda 및 서울시·기상청 API 연동, Web UI 대시보드, 정상·오류(`404`) 시연 검증 |
 | **이승우** | 데이터 · 클라우드 · 운영 | 성북구 데이터셋(`v1`) 구축, CloudFormation 공용 인프라·최소 권한 IAM 설계, 멀티 모델 엔드포인트 배포·자원 삭제 자동화, API Gateway·모니터링·비용 관리 |
