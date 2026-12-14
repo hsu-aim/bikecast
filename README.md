@@ -203,10 +203,12 @@ python scripts/deploy_endpoint.py <BUCKET> arn:aws:iam::<ACCOUNT_ID>:role/bikeca
 python scripts/delete_endpoint.py
 ```
 
-### 5.4 Web UI 실행
+### 5.4 Web UI 실행 (GitHub Pages 또는 로컬 서버)
+- **GitHub Pages 배포 주소**: https://hsu-aim.github.io/bikecast/ (접속 후 상단에 API Gateway URL 입력, 미입력 시 데모 시뮬레이션 동작)
 ```bash
+# 로컬에서 직접 실행할 경우
 python3 -m http.server 8000 -d web
-# 브라우저에서 http://localhost:8000 접속 후 상단에 API Gateway URL 입력 (미입력 시 데모 시뮬레이션 동작)
+# 브라우저에서 http://localhost:8000 접속
 ```
 
 ---

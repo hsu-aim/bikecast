@@ -17,10 +17,12 @@
 
 ## 실행 방법
 
-외부 빌드 도구나 패키지 설치 없이 바로 열 수 있습니다.
+외부 빌드 도구나 패키지 설치 없이 GitHub Pages 또는 로컬에서 바로 열 수 있습니다.
+
+- **GitHub Pages 웹 접속**: https://hsu-aim.github.io/bikecast/
 
 ```bash
-# 방법 1) 로컬 정적 서버로 열기 (권장)
+# 방법 1) 로컬 정적 서버로 열기
 python3 -m http.server 8000 -d web
 # 브라우저에서 http://localhost:8000 접속
 
