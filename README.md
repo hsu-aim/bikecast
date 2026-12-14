@@ -91,6 +91,7 @@ SageMaker 내장 XGBoost(`1.7-1`, `reg:absoluteerror`)로 학습한 `bikecast-h{
 - **비밀정보 보호**: AWS 자격 증명과 서울시 Open API·기상청 단기예보 API 인증키는 저장소에 포함하지 않으며, 런타임에 AWS Secrets Manager에서 로드합니다.
 - **멀티 모델 엔드포인트(MME) 기반 비용 절감**: `h1`, `h2`, `h3` 세 모델을 엔드포인트 3개로 띄우는 대신 `bikecast-endpoint` 단일 인스턴스에 통합 배포하여 시간당 서빙 비용을 **1/3로 절감**하고, 시연·시험 종료 직후 `scripts/delete_endpoint.py`로 즉시 삭제합니다. AWS Budgets 월 예산 임계치 알림(50%, 100%)을 함께 적용합니다.
 - **버전 추적 및 관측성**: 모든 API 요청과 오류(`404 STATION_NOT_FOUND` 포함)에 서버 생성 `request_id`, `dataset_version`, `model_version`, `latency_ms`를 부여해 DynamoDB와 CloudWatch 단일 라인 JSON 로그에 동일하게 남깁니다.
+- **실측 운영 지표 및 실제 청구 비용 (`2026-12-08` 기준)**: 종단 간 통합 시험 `42`건(`200` 정상 `33`건, `404` 미등록 `6`건, `503` 엔드포인트 미기동 `3`건) 모두 설계한 응답 코드로 처리되었으며, 전체 프로젝트 AWS 사용 금액은 **`$0.50`**(학습 `$0.32` · 엔드포인트 `$0.08` · Secrets Manager `$0.10`, 프리티어 크레딧 차감 실청구액 **`$0`**)으로 확인되었습니다. 상세 증빙과 발표 후 자원 정리 절차는 [reports/operations.md](reports/operations.md)에 정리되어 있습니다.
 
 ---
 
@@ -118,16 +119,42 @@ bikecast/
 │   ├── predict_api/lambda_function.py     # POST /predict 핸들러 (bikecast-predict-api)
 │   ├── get_forecasts/lambda_function.py   # GET /forecasts/{station_id} 핸들러 (bikecast-get-forecasts)
 │   └── batch_forecast/lambda_function.py  # 일일 24시간 배치 예측 적재 핸들러 (bikecast-batch-forecast)
-└── web/
-    ├── README.md                    # Web UI 실행 및 시연 가이드
-    ├── index.html                   # 실시간·배치 예측 대시보드 화면
-    ├── styles.css                   # 대시보드 스타일
-    ├── stations.js                  # 성북구 81개 대여소 목록 및 시간대 기준치
-    └── app.js                       # API Gateway 연동 및 오프라인 데모 시뮬레이션 로직
+├── web/
+│   ├── README.md                    # Web UI 실행 및 시연 가이드
+│   ├── index.html                   # 실시간·배치 예측 대시보드 화면
+│   ├── styles.css                   # 대시보드 스타일
+│   ├── stations.js                  # 성북구 81개 대여소 목록 및 시간대 기준치
+│   └── app.js                       # API Gateway 연동 및 오프라인 데모 시뮬레이션 로직
+├── reports/
+│   ├── data-pipeline.md             # 데이터 수집·전처리 및 누출 방지 설계 기록
+│   ├── model-evaluation.md          # 2025-12 테스트 정량 평가 및 실배포 기상 반응 검증
+│   ├── infra-setup.md               # API Gateway · EventBridge · Secrets · MME 배포 기록
+│   ├── operations.md                # IAM 권한 · CloudWatch 42건 운영 지표 · 실제 비용($0.50) · 자원 정리
+│   ├── team-contributions.md        # 팀원별 수행 실적 및 PR 협업 이력
+│   └── evidence/                    # 청구서 · 크레딧 · 외부 API 적재 · 엔드포인트 삭제 캡처 증빙
+└── submission/
+    ├── BikeCast_최종발표자료.pptx     # 기말 최종 발표 슬라이드 (11장)
+    ├── BikeCast_시스템구성도.png      # 최종 AWS 시스템 아키텍처 구성도 이미지
+    ├── BikeCast_최종시스템구성도.pdf  # 최종 시스템 구성도 및 서비스별 역할 명세서 (PDF)
+    ├── BikeCast_AI품질평가결과.pdf    # AI 모델 품질 평가 결과 보고서 (PDF)
+    ├── BikeCast_팀원별수행실적.pdf    # 팀원별 수행 실적 및 산출물 명세서 (PDF)
+    └── BikeCast_백업시연영상.mp4      # 실제 서비스 및 AWS 콘솔 증빙 백업 시연 영상 (2분 15초)
 ```
 
-- 상세 API 스키마 및 Lambda 배포 명세: [lambda/README.md](lambda/README.md)
-- 대시보드 실행 및 시연 안내: [web/README.md](web/README.md)
+### 문서 및 최종 제출 산출물 바로가기
+- **기술·운영 상세 문서**:
+  - 데이터 전처리 파이프라인: [reports/data-pipeline.md](reports/data-pipeline.md)
+  - AI 모델 품질 평가 보고서: [reports/model-evaluation.md](reports/model-evaluation.md)
+  - 배포 인프라 구성 기록: [reports/infra-setup.md](reports/infra-setup.md)
+  - 운영 증빙 · 실제 비용(`$0.50`) · 자원 정리 절차: [reports/operations.md](reports/operations.md)
+  - 팀원별 수행 실적 명세: [reports/team-contributions.md](reports/team-contributions.md)
+  - 상세 API 스키마 및 Web UI 안내: [lambda/README.md](lambda/README.md) · [web/README.md](web/README.md)
+- **기말 최종 제출 파일 (`submission/`)**:
+  - 최종 발표 자료(PPTX): [submission/BikeCast_최종발표자료.pptx](submission/BikeCast_최종발표자료.pptx)
+  - 최종 시스템 구성도(PNG / PDF): [submission/BikeCast_시스템구성도.png](submission/BikeCast_시스템구성도.png) · [submission/BikeCast_최종시스템구성도.pdf](submission/BikeCast_최종시스템구성도.pdf)
+  - AI 품질 평가 결과(PDF): [submission/BikeCast_AI품질평가결과.pdf](submission/BikeCast_AI품질평가결과.pdf)
+  - 팀원별 수행 실적(PDF): [submission/BikeCast_팀원별수행실적.pdf](submission/BikeCast_팀원별수행실적.pdf)
+  - 백업 시연 영상(MP4): [submission/BikeCast_백업시연영상.mp4](submission/BikeCast_백업시연영상.mp4)
 
 ---
 
@@ -188,5 +215,5 @@ python3 -m http.server 8000 -d web
 
 | 이름 | 담당 영역 | 주요 수행 내용 |
 |---|---|---|
-| **정한솔** | AI · API · Web UI | XGBoost `h1~h3` 모델 학습·평가(`MAE`/`RMSE`), API 계약 정의, 실시간·배치 Lambda 및 서울시·기상청 API 연동, Web UI 대시보드, 정상·오류(`404`) 시연 검증 |
-| **이승우** | 데이터 · 클라우드 · 운영 | 성북구 데이터셋(`v1`) 구축, CloudFormation 공용 인프라·최소 권한 IAM 설계, 멀티 모델 엔드포인트 배포·자원 삭제 자동화, API Gateway·모니터링·비용 관리 |
+| **정한솔** | AI · API · Web UI | XGBoost `h1~h3` 모델 학습·평가(`MAE`/`RMSE`), API 계약 정의, 실시간·배치 Lambda 및 서울시·기상청 API 연동, Web UI 대시보드, 정상·오류(`404`) 시연 검증 및 운영 지표·비용 문서화 |
+| **이승우** | 데이터 · 클라우드 · 운영 | 성북구 데이터셋(`v1`) 구축, CloudFormation 공용 인프라·최소 권한 IAM 설계, 멀티 모델 엔드포인트 배포·자원 삭제 자동화, API Gateway·EventBridge·Secrets Manager 구성 |

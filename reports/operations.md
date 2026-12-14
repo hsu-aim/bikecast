@@ -36,7 +36,7 @@ fields http_status, latency_ms
 ```
 
 - 42건 모두 설계한 응답 코드로 처리되었습니다.
-- DynamoDB `bikecast-requests` 기록에서 `parked_source = seoul_realtime_api`, `weather_source = kma_ultra_srt_ncst`를 확인해 외부 API 두 개가 실제로 동작했음을 확인했습니다(`evidence/operations/requests_sources.png`).
+- DynamoDB `bikecast-requests` 기록에서 `parked_source = seoul_realtime_api`, `weather_source = kma_ultra_srt_ncst`를 확인해 외부 API 두 개가 실제로 동작했음을 확인했습니다([evidence/operations/requests_sources.png](evidence/operations/requests_sources.png)).
 
 ## 3. 비용 (청구서 기준, 크레딧 차감 전)
 
@@ -50,7 +50,7 @@ fields http_status, latency_ms
 
 - 예상 비용(약 $2~3)보다 적게 나왔고, 전액 프리티어 크레딧으로 처리되어 실제 청구액은 $0입니다. 크레딧 잔액 약 $178.
 - 비용 통제: 멀티 모델 엔드포인트(인스턴스 1대), 시험 직후 `delete_endpoint.py`로 삭제, 월 $5 예산 알림(50%·100%).
-- 증빙: `evidence/operations/bill_nov_sagemaker.png`, `bill_dec_sagemaker.png`, `credits.png`.
+- 증빙: [evidence/operations/bill_nov_sagemaker.png](evidence/operations/bill_nov_sagemaker.png), [bill_dec_sagemaker.png](evidence/operations/bill_dec_sagemaker.png), [credits.png](evidence/operations/credits.png).
 
 ## 4. 자원 정리 절차 (발표 후)
 
